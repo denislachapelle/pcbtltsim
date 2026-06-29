@@ -1,0 +1,337 @@
+\documentclass[12pt, letterpaper]{article}
+\usepackage{graphicx} % Required for inserting images
+\usepackage{amsmath}
+\usepackage{mdframed}
+\usepackage{amssymb}
+\usepackage{datetime2}
+
+
+
+
+\title{Transient Simulation of PCB trace using MFEM Library; PCB trace extracted from Kicad and meshing done in GMSH}
+
+\author{Denis Lachapelle}
+\date{May 2026}
+
+
+\setlength{\parindent}{0pt}
+
+\begin{document}
+
+\maketitle
+
+\tableofcontents
+
+\section{Introduction}
+The ultimate goal of this project is to simulate in 3D a PCB trace in transient mode. Think of a trace over a full ground plane, a trace with a plane opening underneath, the effect of a via, etc.\\
+
+The source shall be a a step, a sine wave, a pulse, all with a resistive source impedance. The transmission line shall be terminated with a resistive load.\\
+
+For a first version the PCB model will be done directly in GMSH but ultimately the PCB will be in Kicad. The named trace will be extracted and them meshing done using GMSH.\\
+
+The resulting signal at different points on the traces will be plotted using gnuplot.\\
+
+\section{Theory}
+
+\subsection{The Maxwell Equations}
+
+\begin{equation}
+	\nabla \times E = -\frac{\partial B}{\partial t}
+\end{equation}
+\begin{equation}
+	\nabla \times H = J + \frac{\partial D}{\partial t}
+\end{equation}
+\begin{equation}
+	\nabla \cdot D = \rho
+\end{equation}
+\begin{equation}
+	\nabla \cdot B = 0.
+\end{equation}
+
+\begin{equation}
+	D = \epsilon E
+\end{equation}
+\begin{equation}
+	B = \mu H
+\end{equation}
+\begin{equation}
+	J = \sigma E
+\end{equation}
+
+Here we assume $\epsilon$ and $\mu$ are scalar, which is true for isotropic material.
+
+\subsection{Workout the Equations to Solve Only for E}
+From equation 1 and 5,
+\begin{equation}
+	\nabla \times (\mu^{-1} \nabla \times E) = - \frac{\partial} {\partial t} ( \nabla \times H)
+\end{equation}
+Using equation 2 we can eliminate rotational of H,
+\begin{equation}
+	\nabla \times (\mu^{-1} \nabla \times E)  = - \frac{\partial} {\partial t} ( J + \frac{\partial D}{\partial t})
+\end{equation}
+Using equations 5 and 7 we can eliminate D and J. Note that J is composed of $J_v$, $J_s$ and $J_l$; current density in the volume, current density at the source interface and current density at the load interface.
+\begin{equation}
+	\nabla \times (\mu^{-1} \nabla \times E)  = - \epsilon \frac{\partial^2  E} {\partial t^2} - \sigma \frac{\partial  E}{\partial t} - \frac{\partial J_s}{\partial t} - \frac{\partial J_l}{\partial t}
+\end{equation}
+Bringing all $E$ terms to lhs and source term to rhs....
+\begin{equation}
+	\nabla \times (\mu^{-1} \nabla \times E)  + \epsilon \frac{\partial^2  E} {\partial t^2} + \sigma \frac{\partial  E}{\partial t} = - \frac{\partial J_s}{\partial t} - \frac{\partial J_l}{\partial t}
+\end{equation}
+
+\subsection{Better to Use Magnetic Vector Potential A and Voltage Potential V}
+Using A and V will greatly simplify the source and load handling because Vs and Vl will be directly available as node.\\
+
+But V is not perfectly equal to the $\int_{path} E dl$ at high frequency due to the $\frac{\partial B}{\partial t}$ component of the E field.
+
+\subsection{Better to Use Two First Order Equations to Time Step}
+
+So we will derive two first order equations one for $\frac{\partial B}{\partial t}$ and one for $\frac{\partial E}{\partial t}$.\\
+
+Equations 1 and 2 can be rewrite keeping $\frac{\partial}{\partial t}$ on the left side.
+
+\begin{equation}
+	\frac{\partial B}{\partial t} = -  \nabla \times E
+\end{equation}
+\begin{equation}
+	\frac{\partial D}{\partial t} = \nabla \times H  - J 
+\end{equation}
+
+Using equations 5 and 6 we can replace D and H by E and H.
+
+\begin{equation}
+	\frac{\partial E}{\partial t} = \epsilon^{-1}  \nabla \times (\mu^{-1} B)  - \epsilon^{-1} J 
+\end{equation}
+
+Using equation 7 we can eliminate J, Note that J is composed of $J_v$, $J_s$ and $J_l$; current density in the volume, current density at the source interface and current density at the load interface.
+
+\begin{equation}
+	\frac{\partial E}{\partial t} = \epsilon^{-1}  \nabla \times (\mu^{-1} B)  - \epsilon^{-1} \sigma E - \epsilon^{-1} J_s - \epsilon^{-1} J_l  
+\end{equation}
+
+Equations 12 and 15 are the equations we will time step.\\
+
+\subsection{Input Output Port Approach}
+The input and output current will be feed using uniform current density volume connected to both the trace and the ground at the source point and the load point. Since this is not the natural current distribution the port voltage measurement will be done few trace width away form the injection. This distance will allow the current to take its natural density shape within the conductor. This is necessary to adapt to skin effect and proximity effect.\\
+ 
+\subsection{Input Port}
+The input will be a source $V_s$ with a source resistor $R_s$.\\
+
+To compute $j_{S}$ we need to get the $V_{in}$, the voltage at the input port, so that $j_{S} = \frac{V_s}{R_s A_{S}} - \frac{V_{in}}{R_s  A_{S}}$.\\
+
+$j_{S}$: Source current density, a scalar.\\
+$A_{S}$: Source volume area.
+
+
+\subsection{Output Port}
+The output will be loaded with a resistor $R_L$. The same reasoning of the input port applies to the output port. The load current density is taken in the $-z$ direction, so the scalar load term is written as $j_{L} = -\frac{V_{out}}{R_L A_{L}}$.\\
+
+
+$j_{L}$: Trace load current density, a scalar.\\
+$A_{L}$: Trace area load side.
+
+\subsection{Computing Voltage at the Ports}
+To get the voltage at input port a line integral shall be done between the ground plane center and the trace center. Ground plane location correspond to the source connection to the ground plane. To improve the numerical robustness it is better to widen the line and make a surface integral and then divide by the width; this will be the average voltage.\\
+
+The plane will be parallel to the boundary 5 to 10 trace width from the boundary. The plane will be a submesh, transfer map from main to submesh will be use and then we can use the MFEM linearform integrator VectorFEDomainLFIntegrator. The linearform will assemble the vector p, so to get the voltage compute $V = \frac{p^T E}{W}$, where $E$ are the E-field components and $W$ the width of the rectangle (y-direction.)\\
+
+Zero the x and y component of p prior to multiplication.
+
+THE SIGN OF THE RESULTING VOLTAGE MAY NEED TO BE ADJUSTED.\\
+
+
+\subsection{Time Stepping}
+
+Time stepping will be done with backward Euler method.
+
+\section{MFEM Implementation}
+Can I go directly to MFEM implementation without going through all the calculations of weak form? Lets try...\\
+
+Trial functions for E-field are Nédelec.\\
+Trial functions for B-field are Raviart-Thomas.\\
+
+\begin{equation}
+	\frac{\partial B}{\partial t} = -  \nabla \times E
+\end{equation}
+
+\begin{equation}
+	\int_{\Omega} \frac{\partial B}{\partial t} \, \cdot \, W_B \, d\Omega = -  \int_{\Omega} \nabla \times E \, \cdot \, W_B \, d\Omega
+\end{equation}
+
+
+
+\begin{equation}
+	M_B \, \frac{\partial B}{\partial t} = M_1 \, E
+\end{equation}
+
+\begin{equation}
+\begin{aligned}
+	\epsilon \, \frac{\partial E}{\partial t} =  \nabla \times (\mu^{-1} B)  - \sigma E
+	 -  J_{S} -  J_{L}
+\end{aligned}
+\end{equation}
+
+\begin{equation}
+\begin{aligned}
+	\int_{\Omega} \epsilon \, \frac{\partial E}{\partial t} \cdot W_E d\Omega = \int_{\Omega} \nabla \times (\mu^{-1} B) \cdot W_E d\Omega - \int_{\Omega} \sigma E \cdot W_E d\Omega  \\
+	-  \int_{\Omega_{S}} J_{S} \cdot W_E \, d\Omega_L - \int_{\Omega_L} J_L \cdot W_E \, d\Omega_L
+\end{aligned}
+\end{equation}
+
+
+\begin{equation}
+\begin{aligned}
+	M_E \, \frac{\partial E}{\partial t} = M_2 \, B + M_3 \, E 
+	- M_4 \, J_{S} -  M_5 \, J_L
+\end{aligned}
+\end{equation}\\
+
+Recall previously computed equations ...\\
+$V_{in} = \frac{p_{in}^T \, E}{W}$\\
+$j_{TS} = \frac{V_S}{R_s A_{TS}} - \frac{V_{in}}{R_s A_{TS}}$\\
+
+Then ...\\
+
+$j_{TS} = \frac{V_S}{R_s A_{TS}} - \frac{p_{in}^T \, E}{W R_S A_{TS}}$\\
+
+Note that $j_{TS}$ is a scalar and that $J_{TS}$ is a vector will all value to $j_{TS}$, so $J_{TS} =  ONES_{E} \, j_{TS}$, $ONE_{E}$ a column vector of dimension E DOF .\\
+
+Then equation 21 becomes ...
+
+\begin{equation}
+\begin{aligned}
+	M_E \, \frac{\partial E}{\partial t} =
+	M_2 \, B +
+	M_3 \, E \\
+	- M_4 \, ONES_{E} \frac{V_S}{R_s A_{S}} + M4 \, ONES_E \frac{p_{in}^T \, E}{W R_S A_{S}}\\
+	 - M_5 \, ONES_{E} \frac{p_{out}^T \, E}{W R_L A}
+    + Boundary
+\end{aligned}
+\end{equation}\\
+
+$M_B$: VectorFEMassIntegrator, with scalar coeff of 1.0.
+
+$M_1$: MixedVectorCurlIntegrator, with scalar coefficient of -1.0. Note the curl operate on E-field, not on test function.\\
+
+$M_E$: VectorFEMassIntegrator, with scalar coeff of $\epsilon$.
+
+$M_2$: MixedVectorWeakCurlIntegrator, with scalar coeff $\mu^{-1}$.
+
+$M_3$: MixedVectorMassIntegrator, with scalar coeff $-\sigma$.
+
+$M_4$: MixedVectorMassIntegrator, with piecewise constant coefficiient all $0$ except $[0.0, 0.0, 1.0]$ in the source volume.
+
+$M_5$: MixedVectorMassIntegrator, with piecewise constant coefficiient all $0$ except $[0.0, 0.0, -1.0]$ in the load volume.\\
+
+Note on $M_4$ and $M_5$ calculation optimization: $M_4 \, ONES_E$ is a column vector and can be calculated once and used repeatedly is the time stepping loop. The same is true for $M_5 \, ONES_E$.
+
+
+
+
+
+\subsection{Time Stepping, Backward Euler}
+
+This equation can be written in the following form ...
+
+\begin{equation}
+   \dot{U} = 	M_L^{-1} \, M_R \, U + F(t)   
+\end{equation}\\
+
+Backward Euler method can be written ...
+
+\begin{equation}
+	y_{n+1} = 	y_n + h \, \dot{y}_{n+1}   
+\end{equation}\\
+Plugging equation 22 we get ...
+\begin{equation}
+	U_{n+1} = 	U_n + h \, M_L^{-1} \, M_R \, U_{n+1} + h \, F(t) 
+\end{equation}\\
+Working the algebra to get $U_{n+1}$ in term of $U_n$  ... 
+\begin{equation}
+	U_{n+1} - h \, M_L^{-1} \, M_R \, U_{n+1}  = 	U_n + h \, F(t)
+\end{equation}\\
+\begin{equation}
+	( 1 - h \, M_L^{-1} \, M_R) \, U_{n+1}  = 	U_n + h \, F(t)
+\end{equation}\\
+\begin{equation}
+	 ( M_L - h \, M_R) \, U_{n+1} = M_L \,	U_n + h \, M_L \, F(t) 
+\end{equation}\\
+The form of the above equation can be solve with $Ax=b$ solver type.
+
+
+\section{The first Trace Tested}
+Using GMSH place a single trace over a ground plane.
+The mesh "trace-2.msh" is generated with the python script "trace-2.py".\\
+
+\includegraphics[width=0.95\textwidth]{figures/trace-2.png}\\
+
+The following figure shows the input port.
+
+\includegraphics[width=0.95\textwidth]{figures/trace-2-zoom.png}\\
+
+The following physical names are defined:
+
+\begin{verbatim}
+$PhysicalNames
+13
+2 5 "air_boundary"
+2 6 "trace_left"
+2 7 "trace_right"
+2 8 "ground_left"
+2 9 "ground_right"
+2 12 "plane_vin"
+2 13 "plane_vout"
+3 1 "trace"
+3 2 "ground"
+3 3 "dielectric"
+3 4 "air"
+3 10 "source_port"
+3 11 "load_port"
+$EndPhysicalNames
+\end{verbatim}
+ Where the first number is the dimension and the second is the physical interface number.\\
+ 
+\section{Coding}
+Let initially start with the "stltfe1d\_05.cpp" the source code for the 1D transmission line model.
+
+We want to print VIN and VOUT.
+
+Try with DSmoother.
+
+DL260628: To test the compute voltage class I create a fixed E-Field of 1v/m and get a result of 0.00167V which is dielectric thickness plus 2 times copper thickness. So it works fine.\\
+
+The sparse matrix MB using octave spy.\\
+\includegraphics[width=0.95\textwidth]{figures/spy_MB.png}\\
+
+The sparse matrix ME using octave spy.\\
+\includegraphics[width=0.95\textwidth]{figures/spy_ME.png}\\
+
+The sparse matrix M1 using octave spy.\\
+\includegraphics[width=0.95\textwidth]{figures/spy_M1.png}\\
+
+The sparse matrix M2 using octave spy.\\
+\includegraphics[width=0.95\textwidth]{figures/spy_M2.png}\\
+
+
+The sparse matrix M4 using octave spy.\\
+\includegraphics[width=0.95\textwidth]{figures/spy_M4.png}\\
+
+
+The sparse matrix M5 using octave spy.\\
+\includegraphics[width=0.95\textwidth]{figures/spy_M5.png}\\
+
+
+
+
+
+
+
+
+
+
+====
+ 
+r\\
+r\\
+Compile Date and Time: \DTMnow.
+
+\end{document}
