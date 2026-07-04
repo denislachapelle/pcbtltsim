@@ -4,6 +4,10 @@
 \usepackage{mdframed}
 \usepackage{amssymb}
 \usepackage{datetime2}
+\usepackage{stringenc}
+\usepackage{listingsutf8}
+\usepackage[most]{tcolorbox}
+
 
 
 
@@ -110,7 +114,7 @@ Using equation 7 we can eliminate J, Note that J is composed of $J_v$, $J_s$ and
 
 Equations 12 and 15 are the equations we will time step.\\
 
-\subsection{Input Output Port Approach}
+\section{Input Output Port Approach}
 The input and output current will be feed using uniform current density volume connected to both the trace and the ground at the source point and the load point. Since this is not the natural current distribution the port voltage measurement will be done few trace width away form the injection. This distance will allow the current to take its natural density shape within the conductor. This is necessary to adapt to skin effect and proximity effect.\\
  
 \subsection{Input Port}
@@ -139,11 +143,11 @@ Zero the x and y component of p prior to multiplication.
 THE SIGN OF THE RESULTING VOLTAGE MAY NEED TO BE ADJUSTED.\\
 
 
-\subsection{Time Stepping}
+\section{Time Stepping}
 
 Time stepping will be done with backward Euler method.
 
-\section{MFEM Implementation}
+\section{Discretization}
 Can I go directly to MFEM implementation without going through all the calculations of weak form? Lets try...\\
 
 Trial functions for E-field are Nédelec.\\
@@ -208,6 +212,26 @@ Then equation 21 becomes ...
 \end{aligned}
 \end{equation}\\
 
+\begin{equation}
+	\begin{aligned}
+		M_E \, \frac{\partial E}{\partial t} = M_2 \, B +\\
+		(M_3 + M4 \, ONES_E \frac{p_{in}^T}{W R_S A_{S}} - M_5 \, ONES_{E} \frac{p_{out}^T }{W R_L A}) \, E \\
+		- M_4 \, ONES_{E} \frac{V_S}{R_s A_{S}} 
+		+ Boundary
+	\end{aligned}
+\end{equation}\\
+
+\begin{equation}
+	\begin{aligned}
+		M_E \, \frac{\partial E}{\partial t} = M_2 \, B +
+		M_6 \, E \\
+		- M_4 \, ONES_{E} \frac{V_S}{R_s A_{S}} 
+		+ Boundary
+	\end{aligned}
+\end{equation}\\
+
+
+
 $M_B$: VectorFEMassIntegrator, with scalar coeff of 1.0.
 
 $M_1$: MixedVectorCurlIntegrator, with scalar coefficient of -1.0. Note the curl operate on E-field, not on test function.\\
@@ -220,9 +244,15 @@ $M_3$: MixedVectorMassIntegrator, with scalar coeff $-\sigma$.
 
 $M_4$: MixedVectorMassIntegrator, with piecewise constant coefficiient all $0$ except $[0.0, 0.0, 1.0]$ in the source volume.
 
-$M_5$: MixedVectorMassIntegrator, with piecewise constant coefficiient all $0$ except $[0.0, 0.0, -1.0]$ in the load volume.\\
+$M_5$: MixedVectorMassIntegrator, with piecewise constant coefficiient all $0$ except $[0.0, 0.0, -1.0]$ in the load volume.
 
-Note on $M_4$ and $M_5$ calculation optimization: $M_4 \, ONES_E$ is a column vector and can be calculated once and used repeatedly is the time stepping loop. The same is true for $M_5 \, ONES_E$.
+$M_6$: $M_3 + M4 \, ONES_E \frac{p_{in}^T}{W R_S A_{S}} - M_5 \, ONES_{E} \frac{p_{out}^T }{W R_L A}$
+
+
+
+Note on $M_6$: This is calculated once.\\
+
+DL260701: I suspect sigma (conductivity) shall be zero in port\_in and port\_out since J is forced.
 
 
 
@@ -233,17 +263,139 @@ Note on $M_4$ and $M_5$ calculation optimization: $M_4 \, ONES_E$ is a column ve
 This equation can be written in the following form ...
 
 \begin{equation}
-   \dot{U} = 	M_L^{-1} \, M_R \, U + F(t)   
+   M_L \, \dot{U} = 	M_R \, U + F(t)   
 \end{equation}\\
+
+Where,\\
+\[
+M_L = \begin{bmatrix}
+	M_B & 0\\
+	0 & M_E
+\end{bmatrix}
+\],
+
+\[
+M_R = \begin{bmatrix}
+	0 & M_1\\
+	M_2 & M_6
+\end{bmatrix}
+\],
+
+
+\[
+F = \begin{bmatrix}
+	0 \\
+	M_7
+\end{bmatrix}
+*
+V_S
+\],
+
 
 Backward Euler method can be written ...
 
 \begin{equation}
 	y_{n+1} = 	y_n + h \, \dot{y}_{n+1}   
 \end{equation}\\
+
+So we need the derivative at step $n+1$.\\
+
+Assuming $k = \dot{U}$, we can write 23 has ...
+
+\begin{equation}
+	M_L \, k_{n+1} = 	M_R \, U_{n+1} + F_{n+1}  
+\end{equation}\\
+
+And we know ...
+
+\begin{equation}
+	U_{n+1} = U_n + h \, k_{n+1}  
+\end{equation}\\
+
+so ...
+
+\begin{equation}
+	M_L \, k_{n+1} = 	M_R \, (U_n + h \, k_{n+1} )+ F_{n+1}  
+\end{equation}\\
+
+\begin{equation}
+	(M_L - h \, M_R) \, k_{n+1} = 	M_R \, U_n + F_{n+1}  
+\end{equation}\\
+
+\begin{equation}
+	M_7 \, k_{n+1} = 	M_R \, U_n + F_{n+1}  
+\end{equation}\\
+
+Where $M_7 = M_L - h \, M_R $.\\
+
+ The above equation computes $k_{n+1}$ the derivative at time $n+1$. This equation is implemented in TimeDependentOperator::ImplicitSolve function.\\
+ 
+ 
+ 
+ \begin{tcolorbox}[
+ 	breakable,
+ 	colback=white,
+ 	colframe=black,
+ 	title=Not A valid choice
+ 	]
+ 	
+ HERE I WILL TRY TO WORK WITH THE TWO EQUATIONS TO AVOID BlockOperator construct.\\
+ 
+ But I found this is not practical due to cross dependencies.\\
+ Revert to blockoperator based on equation 28.
+ 
+ 
+ \begin{equation}
+ 	M_B \, kb_{n+1} = 	M_1 \, E_{n+1}  
+ \end{equation}\\
+ 
+ \begin{equation}
+ 	\begin{aligned}
+ 		M_E \, ke_{n+1} =
+ 		M_2 \, B_{n+1} +
+ 		M_3 \, E_{n+1} \\
+ 		- M_4 \, ONES_{E} \frac{VS_{n+1}}{R_s A_{S}} + M4 \, ONES_E \frac{p_{in}^T \, E_{n+1}}{W R_S A_{S}}\\
+ 		- M_5 \, ONES_{E} \frac{p_{out}^T \, E_{n+1}}{W R_L A}
+ 		+ Boundary
+ 	\end{aligned}
+ \end{equation}\\
+ 
+ we know that $E_{n+1} = E_{n} + h \, ke_{n+1} $ and  $B_{n+1} = B_{n} + h \, kb_{n+1} $ so we can replace the $E_{n+1}$ and $B_{n+1}$.\\
+ 
+  \begin{equation}
+ 	M_B \, kb_{n+1} = 	M_1 \, E_{n} + M_1 \, h \, ke_{n+1}) 
+ \end{equation}\\
+ 
+ \begin{equation}
+ 	\begin{aligned}
+ 		M_E \, ke_{n+1} =
+ 		M_2 \, B_{n+1} +
+ 		M_3 \, E_{n+1} \\
+ 		- M_4 \, ONES_{E} \frac{VS_{n+1}}{R_s A_{S}} + M4 \, ONES_E \frac{p_{in}^T \, E_{n+1}}{W R_S A_{S}}\\
+ 		- M_5 \, ONES_{E} \frac{p_{out}^T \, E_{n+1}}{W R_L A}
+ 		+ Boundary
+ 	\end{aligned}
+ \end{equation}\\
+ 
+\end{tcolorbox}
+ 
+ 
+ 
+ 
+ \begin{tcolorbox}[
+ 	breakable,
+ 	colback=white,
+ 	colframe=black,
+ 	title=This is not the approach MFEM implement
+ 	]
+ 	
+ 
+ 
+ 
+
 Plugging equation 22 we get ...
 \begin{equation}
-	U_{n+1} = 	U_n + h \, M_L^{-1} \, M_R \, U_{n+1} + h \, F(t) 
+	U_{n+1} = 	U_n + h \, M_L^{-1} \, M_R \, U_{n+1} + h \, F_{n+1}
 \end{equation}\\
 Working the algebra to get $U_{n+1}$ in term of $U_n$  ... 
 \begin{equation}
@@ -256,6 +408,9 @@ Working the algebra to get $U_{n+1}$ in term of $U_n$  ...
 	 ( M_L - h \, M_R) \, U_{n+1} = M_L \,	U_n + h \, M_L \, F(t) 
 \end{equation}\\
 The form of the above equation can be solve with $Ax=b$ solver type.
+ 
+\end{tcolorbox}
+
 
 
 \section{The first Trace Tested}
@@ -319,6 +474,7 @@ The sparse matrix M4 using octave spy.\\
 The sparse matrix M5 using octave spy.\\
 \includegraphics[width=0.95\textwidth]{figures/spy_M5.png}\\
 
+DL260701: I just figure that the timedependentoperator implicitsolve shall provide the derivative at t+dt.
 
 
 
