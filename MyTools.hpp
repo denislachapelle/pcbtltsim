@@ -15,6 +15,9 @@ void MyPrintFile(Mesh *p, bool print, string file);
 void MyPrintFile(Array<int> *p, bool print, string file);
 void MyPrintFile(Vector *p, bool print, string file);
 void MyPrintFile(BlockOperator *p, bool print, string file);
+void MyPrintFile(SparseMatrix *p, bool print, string file);
+
+
 
 bool EntryExists(const mfem::SparseMatrix &A, int i, int j);
 void CleanOutDir();

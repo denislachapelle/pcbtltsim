@@ -73,6 +73,15 @@ void MyPrintFile(BlockOperator *p, bool print, string file)
    }
 }
 
+void MyPrintFile(SparseMatrix *p, bool print, string file)
+{
+   if(print)
+   {
+      std::ofstream out(file);
+      p->Print(out);
+   }
+}
+
 
 bool EntryExists(const mfem::SparseMatrix &A, int i, int j)
 {

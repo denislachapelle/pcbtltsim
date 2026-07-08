@@ -55,6 +55,7 @@ using namespace mfem;
 string mesh_file = "trace-2.msh";
 bool printMatrix = true; // control matrix saving to file.
 bool testComputeVoltageClass = false;
+bool testOuterProduct = false;
 real_t deltaT = 0.05e-9;  //time stepping delta.
 real_t endTime = 1000e-9;
 
@@ -244,19 +245,21 @@ real_t ComputeArea(Mesh &mesh, const std::string &name)
 }
 
 
-
+/*
 class ComputeVoltage
 {
 private:
    
+
    string planeName;
    SubMesh port_submesh;
    string planeAttribute;
    ND_FECollection *FEC;
    FiniteElementSpace *FESpace;
-   LinearForm *lf;
+   LinearForm *sub_lf, *parent_lf;
    GridFunction *eField, *portEField;
-   TransferMap *transferMap;
+   TransferMap *transferMap, *reverseTransferMap;
+   GridFunction *sub_gf, * parent_gf;
    real_t width;
 
    static SubMesh CreatePortSubMesh(Mesh *parentMesh, const string &planeName)
@@ -281,16 +284,27 @@ public:
 
 
 
-      lf = new LinearForm(FESpace);
+      sub_lf = new LinearForm(FESpace);
       Vector zDirVec(3); zDirVec(0) = 0.0; zDirVec(1) = 0.0; zDirVec(2) = 1.0;
       VectorConstantCoefficient zDir(zDirVec);
-      lf->AddDomainIntegrator(new VectorFEDomainLFIntegrator(zDir));
-      lf->Assemble();
-      cout << lf->Size() << " lf->Size()." << "\n";
-      MyPrintFile(lf, printMatrix, planeName+".txt");
+      sub_lf->AddDomainIntegrator(new VectorFEDomainLFIntegrator(zDir));
+      sub_lf->Assemble();
+      cout << sub_lf->Size() << " sub_lf->Size()." << "\n";
+      MyPrintFile(sub_lf, printMatrix, "out/"+planeName+"_sub.txt");
 
       portEField = new GridFunction(FESpace);
       transferMap = new TransferMap(eField->FESpace(), FESpace);
+
+      reverseTransferMap = new TransferMap(FESpace, eField->FESpace());
+      sub_gf = new GridFunction(FESpace); *sub_gf = 0.0;
+      parent_gf = new GridFunction(eField->FESpace()); *parent_gf = 0.0;
+      *sub_gf = *sub_lf;
+      reverseTransferMap->Transfer(*sub_gf, *parent_gf);
+      parent_lf = new LinearForm(eField->FESpace());
+      *parent_lf = 0.0;
+      *parent_lf = *parent_gf;
+      cout << parent_lf->Size() << " parent_lf->Size()." << "\n";
+      MyPrintFile(parent_lf, printMatrix, "out/"+planeName+"_parent.txt");
 
       // Compute the plane width in the y direction.
       double ymin = std::numeric_limits<double>::max();
@@ -312,13 +326,124 @@ public:
       // the path width to get the voltage.
 
       transferMap->Transfer(*eField, *portEField);
-      real_t result = InnerProduct(*lf, *portEField) / width;
+      real_t result = InnerProduct(*sub_lf, *portEField) / width;
       return result;
    }
 
-   LinearForm *GetLinearForm() { return lf; }   
+   LinearForm *GetSubmeshLinearForm() { return sub_lf; }
+
+   LinearForm *GetParentLinearForm() { return parent_lf; }
+   
+   real_t GetWidth() { return width; }
 
 };
+*/
+
+
+class ComputeVoltage
+{
+private:
+   string planeName;
+   LinearForm *lf;
+   GridFunction *eField;
+   PWVectorCoefficient *zDirCoeff;
+   real_t width;
+   Mesh *mesh;
+
+public:
+   ComputeVoltage(GridFunction &eField_, const string &planeName_)
+      : eField(&eField_), planeName(planeName_)
+   {
+      mesh = eField_.FESpace()->GetMesh();
+
+      lf = new LinearForm(eField_.FESpace());
+      zDirCoeff = new PWVectorCoefficient(3);
+
+      Vector yDirVec(3); yDirVec = 0.0; yDirVec(1) = 1.0;
+      VectorConstantCoefficient yDirConst(yDirVec);
+
+      Vector zeroVec(3); zeroVec = 0.0;
+      VectorConstantCoefficient zeroConst(zeroVec);
+ 
+
+      int max_attr = mesh->bdr_attributes.Max();
+      for (int attr = 1; attr <= max_attr; attr++)
+      {
+         zDirCoeff->UpdateCoefficient(attr, zeroConst);
+      }
+
+      Array<int> attrs = mesh->bdr_attribute_sets.GetAttributeSet(planeName_);
+      for (int i = 0; i < attrs.Size(); i++)
+      {
+         zDirCoeff->UpdateCoefficient(attrs[i], yDirConst);
+      }
+
+      Array<int> attrs_marker = mesh->bdr_attribute_sets.GetAttributeSetMarker(planeName_);
+      lf->AddBoundaryIntegrator(new VectorFEBoundaryTangentLFIntegrator(*zDirCoeff));
+      lf->Assemble();
+      MyPrintFile(lf, printMatrix, "out/" + planeName + ".txt");
+
+      double ymin = std::numeric_limits<double>::max();
+      double ymax = -std::numeric_limits<double>::max();
+      Array<int> bdr_verts;
+      for (int be = 0; be < mesh->GetNBE(); be++)
+      {
+         int battr = mesh->GetBdrAttribute(be);
+         for (int ai = 0; ai < attrs.Size(); ai++)
+         {
+            if (battr == attrs[ai])
+            {
+               mesh->GetBdrElementVertices(be, bdr_verts);
+               for (int vi = 0; vi < bdr_verts.Size(); vi++)
+               {
+                  const double *v = mesh->GetVertex(bdr_verts[vi]);
+                  ymin = std::min(ymin, v[1]);
+                  ymax = std::max(ymax, v[1]);
+               }
+               break;
+            }
+         }
+      }
+      width = ymax - ymin;
+      MFEM_VERIFY(width > 0.0, "ComputeVoltage: computed width is zero");
+   }
+
+   ~ComputeVoltage()
+   {
+      delete lf;
+      delete zDirCoeff;
+   }
+
+   real_t GetVoltage()
+   {
+      return InnerProduct(*lf, *eField) / width;
+   }
+
+   LinearForm *GetLinearForm() { return lf; }
+   real_t GetWidth() { return width; }
+};
+
+
+
+void OuterProduct(Vector &v1, Vector &v2, SparseMatrix &M)
+{
+
+   MFEM_ASSERT(M.Height() == v1.Size(), "Wrong matrix height.");
+   MFEM_ASSERT(M.Width() == v2.Size(), "Wrong matrix width.");
+   MFEM_ASSERT(!M.Finalized(), "Matrix must not be finalized before Add().");
+
+   M = 0.0;
+   for (int i = 0; i < v1.Size(); i++)
+   {
+      if (v1(i) == 0.0) continue;
+      for (int j = 0; j < v2.Size(); j++)
+      {
+         if(v2(j) == 0.0) continue;
+         M.Add(i,j, v1(i) * v2(j));
+      }
+   }
+   M.Finalize();
+}
 
 //
 // PCBTraceOperator is used to timestep, it compute X(n+1).
@@ -340,9 +465,9 @@ private:
 
 
    BilinearForm *ME, *MB;
-   MixedBilinearForm  *M1, *M2, *M3, *M4, *M5;
-   Vector *M4Column, *M5Column;
-   SparseMatrix *M6, *M7;
+   MixedBilinearForm  *M1, *M2, *M3;
+   SparseMatrix M6;
+   LinearForm *M4, *M5;
    Vector *POUT, *PIN;
    real_t areaGground, areaTrace;
    const real_t traceWidth = 1e-3; // 1mm trace width.
@@ -485,30 +610,28 @@ for (int i = 0; i < attrs_load.Size(); i++)
       M3->Finalize();
       MyPrintFile(M3, printMatrix, "out/M3.txt");
 
-      M4 = new MixedBilinearForm(BFESpace, EFESpace);
-      M4->AddDomainIntegrator(new MixedVectorMassIntegrator(*jSrcCoeff));
+      M4 = new LinearForm(EFESpace);
+      M4->AddDomainIntegrator(new VectorFEDomainLFIntegrator(*jSrcCoeff));
       M4->Assemble();
-      M4->Finalize();
       MyPrintFile(M4, printMatrix, "out/M4.txt");
 
-
-      M4Column = new Vector(M4->Height());
-      M4->SpMat().GetRowSums(*M4Column);
-      MyPrintFile(M4Column, printMatrix, "out/M4Column.txt");
-
-      M5 = new MixedBilinearForm(BFESpace, EFESpace);
-      M5->AddDomainIntegrator(new MixedVectorMassIntegrator(*jLoadCoeff));
+      M5 = new LinearForm(EFESpace);
+      M5->AddDomainIntegrator(new VectorFEDomainLFIntegrator(*jLoadCoeff));
       M5->Assemble();
-      M5->Finalize();
       MyPrintFile(M5, printMatrix, "out/M5.txt");
-
-       
-      M5Column = new Vector(M5->Height());
-      M5->SpMat().GetRowSums(*M5Column);
-      MyPrintFile(M5Column, printMatrix, "out/M5Column.txt");
 
       voltageInput = new ComputeVoltage(*EGF, "plane_vin");
       voltageOutput = new ComputeVoltage(*EGF, "plane_vout");
+
+      M6 = M3->SpMat();
+      MFEM_VERIFY(M6.Height() == M3->Height(), "M6.Height() != M3->Height()");
+      MFEM_VERIFY(M6.Width() == M3->Width(), "M6.Width() != M3->Width()");
+      SparseMatrix temp1(M6.Height(), M6.Width());
+      OuterProduct(*M4, *(voltageInput->GetLinearForm()), temp1);
+      M6.Add(1.0/(ComputeArea(*mesh, "port_in") * Rs * voltageInput->GetWidth()), temp1);
+      SparseMatrix temp2(M6.Height(), M6.Width());
+      OuterProduct(*M5, *(voltageOutput->GetLinearForm()), temp2);
+      M6.Add(1.0/(ComputeArea(*mesh, "port_out") * Rl * voltageOutput->GetWidth()), temp2);
 
       bPrec = new GSSmoother(MB->SpMat());
       bSolver = new GMRESSolver;
@@ -560,9 +683,9 @@ for (int i = 0; i < attrs_load.Size(); i++)
       M2->Mult(bIn, *eRhs);
       M3->AddMult(eIn, *eRhs);
 
-      eRhs->Add(Js, *M4Column);
+      eRhs->Add(Js, *M4);
       
-      eRhs->Add(Jl, *M5Column);
+      eRhs->Add(Jl, *M5);
 
       eSolver->Mult(*eRhs, eOut);
 
@@ -614,6 +737,8 @@ int main(int argc, char *argv[])
                   "0-no visualisation, 1-GLVIS 2-gnuplot");
    args.AddOption(&testComputeVoltageClass, "-tcvp", "--tcvp", "-notcvp", "--notcvp",
                   "Test Compute Voltage Class.");
+   args.AddOption(&testOuterProduct, "-top", "--top", "-notop", "--notop",
+                  "Test Outer Product function.");
       
 
                   
@@ -670,6 +795,7 @@ int main(int argc, char *argv[])
    BGF->MakeRef(BFESpace, U, 0);
    EGF->MakeRef(EFESpace, U, bNbrDof);
 
+
    if(testComputeVoltageClass)
    {
       ComputeVoltage *voltageInput, *voltageOutput;
@@ -683,6 +809,24 @@ int main(int argc, char *argv[])
       cout << voltageInput->GetVoltage() << " voltageInput->GetVoltage()\n";
       cout << voltageOutput->GetVoltage() << " voltageOutput->GetVoltage()\n";
       cout << "\n";
+/*
+      //test using parent linear form.
+      cout << "Test report using parent linear form\n";
+      cout << InnerProduct(*(voltageInput->GetParentLinearForm()), *EGF) / voltageInput->GetWidth() << " voltageInput->GetVoltage()\n";
+      cout << InnerProduct(*(voltageOutput->GetParentLinearForm()), *EGF) / voltageOutput->GetWidth() << " voltageOutput->GetVoltage()\n";
+      cout << "\n";
+*/
+      return 0; //stop the program.
+   }
+
+
+   if(testOuterProduct)
+   {
+      Vector v1(3); v1 = 0.0; v1(0) = 1.0; v1(1) = 3.0; v1(2) = 5.0; 
+      Vector v2(4); v2 = 0.0; v2(0) = 7.0; v2(1) = 11.0; v2(3) = 13.0;
+      SparseMatrix M(v1.Size(), v2.Size());
+      OuterProduct(v1, v2, M);
+      MyPrintFile(&M, printMatrix, "out/OuterProduct.txt");
       return 0; //stop the program.
    }
       

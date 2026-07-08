@@ -197,8 +197,6 @@ Then ...\\
 
 $j_{TS} = \frac{V_S}{R_s A_{TS}} - \frac{p_{in}^T \, E}{W R_S A_{TS}}$\\
 
-Note that $j_{TS}$ is a scalar and that $J_{TS}$ is a vector will all value to $j_{TS}$, so $J_{TS} =  ONES_{E} \, j_{TS}$, $ONE_{E}$ a column vector of dimension E DOF .\\
-
 Then equation 21 becomes ...
 
 \begin{equation}
@@ -206,8 +204,8 @@ Then equation 21 becomes ...
 	M_E \, \frac{\partial E}{\partial t} =
 	M_2 \, B +
 	M_3 \, E \\
-	- M_4 \, ONES_{E} \frac{V_S}{R_s A_{S}} + M4 \, ONES_E \frac{p_{in}^T \, E}{W R_S A_{S}}\\
-	 - M_5 \, ONES_{E} \frac{p_{out}^T \, E}{W R_L A}
+	- M_4 \, \frac{V_S}{R_s A_{S}} + M4 \, \frac{p_{in}^T \, E}{W R_S A_{S}}\\
+	 - M_5 \, \frac{p_{out}^T \, E}{W R_L A}
     + Boundary
 \end{aligned}
 \end{equation}\\
@@ -215,8 +213,8 @@ Then equation 21 becomes ...
 \begin{equation}
 	\begin{aligned}
 		M_E \, \frac{\partial E}{\partial t} = M_2 \, B +\\
-		(M_3 + M4 \, ONES_E \frac{p_{in}^T}{W R_S A_{S}} - M_5 \, ONES_{E} \frac{p_{out}^T }{W R_L A}) \, E \\
-		- M_4 \, ONES_{E} \frac{V_S}{R_s A_{S}} 
+		(M_3 + M4 \, \frac{p_{in}^T}{W R_S A_{S}} - M_5 \, \frac{p_{out}^T }{W R_L A}) \, E \\
+		- M_4 \, \frac{V_S}{R_s A_{S}} 
 		+ Boundary
 	\end{aligned}
 \end{equation}\\
@@ -225,7 +223,7 @@ Then equation 21 becomes ...
 	\begin{aligned}
 		M_E \, \frac{\partial E}{\partial t} = M_2 \, B +
 		M_6 \, E \\
-		- M_4 \, ONES_{E} \frac{V_S}{R_s A_{S}} 
+		- M_4 \, \frac{V_S}{R_s A_{S}} 
 		+ Boundary
 	\end{aligned}
 \end{equation}\\
@@ -242,11 +240,11 @@ $M_2$: MixedVectorWeakCurlIntegrator, with scalar coeff $\mu^{-1}$.
 
 $M_3$: MixedVectorMassIntegrator, with scalar coeff $-\sigma$.
 
-$M_4$: MixedVectorMassIntegrator, with piecewise constant coefficiient all $0$ except $[0.0, 0.0, 1.0]$ in the source volume.
+$M_4$: VectorFEDomainLFIntegrator, with piecewise constant coefficiient all $0$ except $[0.0, 0.0, 1.0]$ in the source volume.
 
-$M_5$: MixedVectorMassIntegrator, with piecewise constant coefficiient all $0$ except $[0.0, 0.0, -1.0]$ in the load volume.
+$M_5$: VectorFEDomainLFIntegrator, with piecewise constant coefficiient all $0$ except $[0.0, 0.0, 1.0]$ in the load volume.
 
-$M_6$: $M_3 + M4 \, ONES_E \frac{p_{in}^T}{W R_S A_{S}} - M_5 \, ONES_{E} \frac{p_{out}^T }{W R_L A}$
+$M_6$: $M_3 + M4 \, \frac{p_{in}^T}{W R_S A_{S}} - M_5 \, \frac{p_{out}^T }{W R_L A}$
 
 
 
