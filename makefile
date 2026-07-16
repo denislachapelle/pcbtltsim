@@ -16,12 +16,12 @@ GMSH_DIR ?= /
 
 all: pcbtltsim
 
-pcbtltsim: pcbtltsim.cpp MyTools.cpp
+pcbtltsim: pcbtltsim.cpp mytools.cpp
 	g++ -g -O0 -std=c++17 -fmax-errors=5 \
   -I/mnt/c/mfem/mfem-4.8 \
   -I/mnt/c/mfem/mfem-4.8/../SuiteSparse/include \
   -I$(MFEM_DIR48)/../hypre-2.33.0/src/hypre/include \
-  pcbtltsim.cpp MyTools.cpp \
+  pcbtltsim.cpp mytools.cpp \
   -L/mnt/c/mfem/mfem-4.8 -lmfem \
   -L/usr/lib/x86_64-linux-gnu \
   -lumfpack -lcholmod -lcamd -lccolamd -lcolamd -lamd -lklu -lsuitesparseconfig \
