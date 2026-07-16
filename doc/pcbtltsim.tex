@@ -100,7 +100,7 @@ Equations 1 and 2 can be rewrite keeping $\frac{\partial}{\partial t}$ on the le
 	\frac{\partial D}{\partial t} = \nabla \times H  - J 
 \end{equation}
 
-Using equations 5 and 6 we can replace D and H by E and H.
+Using equations 5 and 6 we can replace D and H by E and B.
 
 \begin{equation}
 	\frac{\partial E}{\partial t} = \epsilon^{-1}  \nabla \times (\mu^{-1} B)  - \epsilon^{-1} J 
@@ -136,9 +136,11 @@ $A_{L}$: Trace area load side.
 \subsection{Computing Voltage at the Ports}
 To get the voltage at input port a line integral shall be done between the ground plane center and the trace center. Ground plane location correspond to the source connection to the ground plane. To improve the numerical robustness it is better to widen the line and make a surface integral and then divide by the width; this will be the average voltage.\\
 
-The plane will be parallel to the boundary 5 to 10 trace width from the boundary. The plane will be a submesh, transfer map from main to submesh will be use and then we can use the MFEM linearform integrator VectorFEDomainLFIntegrator. The linearform will assemble the vector p, so to get the voltage compute $V = \frac{p^T E}{W}$, where $E$ are the E-field components and $W$ the width of the rectangle (y-direction.)\\
+The plane will be parallel to the boundary 5 to 10 trace width from the boundary.\\
 
-Zero the x and y component of p prior to multiplication.
+I use use a LinearForm with a boundary integrator, lf->AddBoundaryIntegrator(new VectorFEBoundaryTangentLFIntegrator(*zDirCoeff)), the zDirCoeff is (0, 0, 0) every wehre ecxepted in the interior plane it is (0,1, 0) so that the integration is only the z component. Note the plane is align with the y-z plane.\\
+
+The linearform will assemble the vector p, so to get the voltage compute $V = \frac{p^T E}{W}$, where $E$ are the E-field components and $W$ the width of the rectangle (y-direction.)\\
 
 THE SIGN OF THE RESULTING VOLTAGE MAY NEED TO BE ADJUSTED.\\
 
@@ -205,7 +207,7 @@ Then equation 21 becomes ...
 	M_2 \, B +
 	M_3 \, E \\
 	- M_4 \, \frac{V_S}{R_s A_{S}} + M4 \, \frac{p_{in}^T \, E}{W R_S A_{S}}\\
-	 - M_5 \, \frac{p_{out}^T \, E}{W R_L A}
+	 + M_5 \, \frac{p_{out}^T \, E}{W R_L A}
     + Boundary
 \end{aligned}
 \end{equation}\\
@@ -213,7 +215,7 @@ Then equation 21 becomes ...
 \begin{equation}
 	\begin{aligned}
 		M_E \, \frac{\partial E}{\partial t} = M_2 \, B +\\
-		(M_3 + M4 \, \frac{p_{in}^T}{W R_S A_{S}} - M_5 \, \frac{p_{out}^T }{W R_L A}) \, E \\
+		(M_3 + M4 \, \frac{p_{in}^T}{W R_S A_{S}} + M_5 \, \frac{p_{out}^T }{W R_L A}) \, E \\
 		- M_4 \, \frac{V_S}{R_s A_{S}} 
 		+ Boundary
 	\end{aligned}
@@ -230,25 +232,22 @@ Then equation 21 becomes ...
 
 
 
-$M_B$: VectorFEMassIntegrator, with scalar coeff of 1.0.
+$M_B$: BilinearForm with VectorFEMassIntegrator, with scalar coeff of 1.0.
 
-$M_1$: MixedVectorCurlIntegrator, with scalar coefficient of -1.0. Note the curl operate on E-field, not on test function.\\
+$M_1$: MixedBilinearForm with MixedVectorCurlIntegrator, with scalar coefficient of -1.0. Note the curl operate on E-field, not on test function.\\
 
-$M_E$: VectorFEMassIntegrator, with scalar coeff of $\epsilon$.
+$M_E$: BilinearForm with VectorFEMassIntegrator, with scalar coeff of $\epsilon$.
 
-$M_2$: MixedVectorWeakCurlIntegrator, with scalar coeff $\mu^{-1}$.
+$M_2$: MixedBilinearForm with MixedVectorWeakCurlIntegrator, with scalar coeff $\mu^{-1}$.
 
-$M_3$: MixedVectorMassIntegrator, with scalar coeff $-\sigma$.
+$M_3$: MixedBilinearForm with MixedVectorMassIntegrator, with scalar coeff $-\sigma$.
 
-$M_4$: VectorFEDomainLFIntegrator, with piecewise constant coefficiient all $0$ except $[0.0, 0.0, 1.0]$ in the source volume.
+$M_4$: LinearForm with VectorFEDomainLFIntegrator, with piecewise constant coefficiient all $0$ except $[0.0, 0.0, 1.0]$ in the source volume.
 
-$M_5$: VectorFEDomainLFIntegrator, with piecewise constant coefficiient all $0$ except $[0.0, 0.0, 1.0]$ in the load volume.
+$M_5$: LinearForm with VectorFEDomainLFIntegrator, with piecewise constant coefficiient all $0$ except $[0.0, 0.0, 1.0]$ in the load volume.
 
-$M_6$: $M_3 + M4 \, \frac{p_{in}^T}{W R_S A_{S}} - M_5 \, \frac{p_{out}^T }{W R_L A}$
+$M_6$: Is an MFEM::Operator implementing the action of $M_3 + M4 \, \frac{p_{in}^T}{W R_S A_{S}} + M_5 \, \frac{p_{out}^T }{W R_L A}$\\
 
-
-
-Note on $M_6$: This is calculated once.\\
 
 DL260701: I suspect sigma (conductivity) shall be zero in port\_in and port\_out since J is forced.
 
@@ -283,12 +282,11 @@ M_R = \begin{bmatrix}
 \[
 F = \begin{bmatrix}
 	0 \\
-	M_7
+	\frac{M_4}{R_S \, A_S}
 \end{bmatrix}
-*
-V_S
 \],
 
+In MFEM $M_L$, $M_R$ amd $F$ shall all be block operators.\\
 
 Backward Euler method can be written ...
 
@@ -324,7 +322,7 @@ so ...
 	M_7 \, k_{n+1} = 	M_R \, U_n + F_{n+1}  
 \end{equation}\\
 
-Where $M_7 = M_L - h \, M_R $.\\
+Where $M_7 = M_L - h \, M_R $. Which is an MFEM::Operator.\\
 
  The above equation computes $k_{n+1}$ the derivative at time $n+1$. This equation is implemented in TimeDependentOperator::ImplicitSolve function.\\
  
@@ -443,7 +441,7 @@ $EndPhysicalNames
 \end{verbatim}
  Where the first number is the dimension and the second is the physical interface number.\\
  
-\section{Coding}
+\section{Coding/Debugging}
 Let initially start with the "stltfe1d\_05.cpp" the source code for the 1D transmission line model.
 
 We want to print VIN and VOUT.
@@ -472,7 +470,49 @@ The sparse matrix M4 using octave spy.\\
 The sparse matrix M5 using octave spy.\\
 \includegraphics[width=0.95\textwidth]{figures/spy_M5.png}\\
 
-DL260701: I just figure that the timedependentoperator implicitsolve shall provide the derivative at t+dt.
+
+The sparse matrix M6 using octave spy.\\
+\includegraphics[width=0.95\textwidth]{figures/spy_M6.png}\\
+
+The block operator lhsOp using octave spy.\\
+\includegraphics[width=0.95\textwidth]{figures/spy_lhsOp.png}\\
+
+The block operator rhsOp using octave spy.\\
+\includegraphics[width=0.95\textwidth]{figures/spy_rhsOp.png}\\
+
+DL260701: I just figure that the timedependentoperator implicitsolve shall provide the derivative at t+dt.\\
+
+DL260713: I add a preconditioner suggested by chargpt and make some sign correction; next step is to revise everything, starting with the theory and then the code and sign convention.\\
+
+I move the vin\_plane and vout\_plane at 1mm instead of 1 cm; no serious change.\\
+
+I make epsilon coeff everywhere the same; no serious change.\\
+
+I made the air margin 2 cm; no serious change.\\
+
+I made copper\_thickness 0.5 mm; no serious change.\\
+
+If I reduce the delta t very small such as 0.001ns; solver converge, but vin rise to minus very large value, over -1e15.\\
+
+Since the trace is 12 cm, the travel time should be about $0.06e-9 = \frac{0.012}{2e8}$. I adjust the dt and simulation time to 0.6ps and 1ns. Still not converge.\\
+ 
+ I change the sign of M5 term in M6Operator; no improvement.\\
+ 
+ \subsection{Try with Simplified Model}
+ 
+\begin{itemize}
+   \item  do not couple with source and load.
+   	\item Use a fixed current source, not depending on Vs nor Rs.
+	\item Do not inject current to simulate the load, just have the port conducting like the trace.
+	\item Use a larger value for sigma.
+	\item This will be an option in the software, -usm, for use simplified model.
+\end{itemize} 
+
+The outer solver converge, but the voltage at plane\_vin diverge.\\
+
+
+
+
 
 
 

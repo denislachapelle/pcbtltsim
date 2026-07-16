@@ -87,15 +87,15 @@ dielectric_thickness = 1.6e-3
 trace_width = 1.0e-3
 port_thickness = trace_width
 trace_length = dielectric_length + 2 *port_thickness
-copper_thickness = 35.0e-6
+copper_thickness = 0.5e-3 #35.0e-6
 
 
 
-air_margin_top = 2e-3  #0.5e-2
-air_margin_bottom = 2e-3 #0.5e-2
-air_margin_side = 2e-3 #0.5e-2
+air_margin_top = 2e-2  #0.5e-2
+air_margin_bottom = 2e-2 #0.5e-2
+air_margin_side = 2e-2 #0.5e-2
 
-port_gap = 1e-2
+port_gap = 1e-3
 
 
 # Coordinate convention:

@@ -17,7 +17,7 @@ GMSH_DIR ?= /
 all: pcbtltsim
 
 pcbtltsim: pcbtltsim.cpp MyTools.cpp
-	g++ -g -O0 -std=c++11 -fmax-errors=5 \
+	g++ -g -O0 -std=c++17 -fmax-errors=5 \
   -I/mnt/c/mfem/mfem-4.8 \
   -I/mnt/c/mfem/mfem-4.8/../SuiteSparse/include \
   -I$(MFEM_DIR48)/../hypre-2.33.0/src/hypre/include \
