@@ -14,33 +14,6 @@
 //  ----
 //  June 2026
 
-//  Purpose
-//  -------
-//  This program simulates the transient electromagnetic behavior of a 3D
-//  printed-circuit-board trace using MFEM. It builds the finite-element
-//  discretization, solves the coupled field equations over time, and computes
-//  the voltage/current response at the source and load ports.
-//
-//  Mathematical model
-//  ------------------
-//  The solver discretizes a time-dependent Maxwell-type formulation in the
-//  electric-field and magnetic-field unknowns. In compact form, the system is
-//  written as M_e dE/dt + K E = J(t) and M_b dB/dt + C B = 0, where the
-//  operators represent the electric and magnetic field couplings, material
-//  parameters, and the source/load excitation. The time stepping uses an
-//  implicit update over the chosen time step deltaT.
-//
-//  Input and output ports
-//  ----------------------
-//  The source and load are modeled as boundary ports on the mesh. The code
-//  assigns current excitation to the input port and load behavior to the
-//  output port, then evaluates the resulting electric field and converts it
-//  into voltages by integrating along the port path and dividing by the port
-//  width.
-//
-//
-//==============================================================================
-
 #include <mfem.hpp>
 #include "mytools.hpp"
 #include <iostream>
@@ -57,7 +30,6 @@ string mesh_file = "trace-2.msh";
 bool printMatrix = true; // control matrix saving to file.
 bool testComputeVoltageClass = false;
 bool testOuterProduct = false;
-bool useSimplifiedModel = true; //use simplified model for testing.
 real_t deltaT = 0.6e-12;  //time stepping delta.
 real_t endTime = 1e-9;
 
@@ -234,16 +206,7 @@ public:
       // Perform the matrix-vector multiplication
       M3->Mult(x, y);
 
-      if(!useSimplifiedModel)
-      {
-         // Add the source product contributions
-         real_t tempIn = InnerProduct(*voltageInputLF, x) / (voltageInputWidth * Rs * sourcePortArea);
-         y.Add(tempIn, *M4);
 
-         // Add the load product contributions
-         real_t tempOut = InnerProduct(*voltageOutputLF, x) / (voltageOutputWidth * Rl * loadPortArea);
-         y.Add(tempOut, *M5);
-      }
    }
 }; // End of m6Operator class.
 
@@ -329,6 +292,8 @@ public:
     {
         bSolver =
             std::make_unique<mfem::GSSmoother>(MB.SpMat());
+
+            
     }
 
     void SetDeltaT(mfem::real_t dt_)
@@ -389,8 +354,19 @@ public:
             offsets[1],
             offsets[2] - offsets[1]);
 
-        bSolver->Mult(xB, yB);
-        eSolver->Mult(xE, yE);
+       // bSolver->Mult(xB, yB);
+       // eSolver->Mult(xE, yE);
+
+        yB = 0.0; yE = 0.0;
+for (int i = 0; i < 10; i++)
+{
+    bSolver->iterative_mode = true;
+    eSolver->iterative_mode = true;
+    bSolver->Mult(xB, yB);
+    eSolver->Mult(xE, yE);
+}
+
+
     }
 };
 
@@ -415,6 +391,7 @@ private:
 
 
    BilinearForm *ME, *MB;
+   Vector *scaleMB, *scaleME;
    MixedBilinearForm  *M1, *M2, *M3;
    Operator *M6;
    LinearForm *M4, *M5;
@@ -424,6 +401,8 @@ private:
    real_t Js, Jl; 
    Vector *bRhs, *eRhs, *bLhs, *eLhs;
    mfem::GMRESSolver *solver = nullptr;
+   Vector previousK;
+   bool havePreviousK = false;
 
    ComputeVoltage *voltageInput, *voltageOutput;
 
@@ -467,7 +446,7 @@ public:
       epsilon = epsilon_;
       Array<int> &attrs = mesh->attribute_sets.GetAttributeSet("dielectric");
       MFEM_VERIFY(attrs.Size() == 1, "dielectric attribute set must have one attribute");
-      epsilon[attrs[0] - 1] = epsilon_; //4.0*epsilon_; // dielectric permittivity.
+      epsilon[attrs[0] - 1] = 4.0*epsilon_; // dielectric permittivity.
       PWConstCoefficient PWCCEpsilon(epsilon);
 //
 // conductivity.
@@ -489,8 +468,7 @@ public:
 
       attrs = mesh->attribute_sets.GetAttributeSet("load_port");
       MFEM_VERIFY(attrs.Size() == 1, "load_port attribute set must have one attribute");
-      if(!useSimplifiedModel) minusSigma[attrs[0]-1] = 0.0;
-      else minusSigma[attrs[0]-1] = - sigma_;
+      minusSigma[attrs[0]-1] = - sigma_;
 
       attrs = mesh->attribute_sets.GetAttributeSet("dielectric");
       MFEM_VERIFY(attrs.Size() == 1, "dielectric attribute set must have one attribute");
@@ -533,16 +511,7 @@ for (int attr = 1; attr <= max_attr; attr++)
     jLoadCoeff->UpdateCoefficient(attr, *zero3DCoeff);
 }
 
-if(!useSimplifiedModel)
-{
-    Array<int> &attrs_load = BFESpace->GetMesh()->attribute_sets.GetAttributeSet("load_port");
-
-    for (int i = 0; i < attrs_load.Size(); i++)
-    {
-        jLoadCoeff->UpdateCoefficient(attrs_load[i], *zDirCoeff);     
-    }
-}
-      
+     
       //
       // Define the bilinear forms.
       //
@@ -589,6 +558,44 @@ if(!useSimplifiedModel)
       M5->Assemble();
       MyPrintFile(M5, printMatrix, "out/M5.txt");
 
+      //
+      // Compute scaling vector for MB and ME.
+      //
+
+      scaleMB = new Vector(MB->Height());
+      for (int i = 0; i < MB->Height(); i++) 
+      {
+         mfem::Array<int> cols;
+         mfem::Vector values;
+         MB->SpMat().GetRow(i, cols, values); // Extract active entries of row i
+         (*scaleMB)(i) = values.Norml1(); 
+      }
+
+      // Invert the norms to get scaling factors (handle division by zero safely)
+      for (int i = 0; i < scaleMB->Size(); i++) 
+      {
+         (*scaleMB)(i) = ((*scaleMB)(i) > 1e-15) ? (1.0 / (*scaleMB)(i)) : 0.0;
+      }
+
+
+      scaleME = new Vector(ME->Height());
+      for (int i = 0; i < ME->Height(); i++) 
+      {
+         mfem::Array<int> cols;
+         mfem::Vector values;
+         ME->SpMat().GetRow(i, cols, values); // Extract active entries of row i
+         (*scaleME)(i) = values.Norml1(); 
+      }
+
+      // Invert the norms to get scaling factors (handle division by zero safely)
+      for (int i = 0; i < scaleME->Size(); i++) 
+      {
+         (*scaleME)(i) = ((*scaleME)(i) > 1e-15) ? (1.0 / (*scaleME)(i)) : 0.0;
+      }
+
+      real_t kB =
+      std::sqrt(mu_ * epsilon_); // reference medium
+
       voltageInput = new ComputeVoltage(*EGF, "plane_vin");
       voltageOutput = new ComputeVoltage(*EGF, "plane_vout");
 
@@ -627,8 +634,9 @@ if(!useSimplifiedModel)
  // Build the rhsOp operator, insert each block.
    // row 0 ...
       MR = new BlockOperator(*rowBlockOffsets, *colBlockOffsets);
-      MR->SetBlock(0, 1, M1);
-      MR->SetBlock(1, 0, M2);
+      kB = 1.0;
+      MR->SetBlock(0, 1, M1, 1.0/kB);
+      MR->SetBlock(1, 0, M2, kB);
       MR->SetBlock(1, 1, M6);
       // MyPrintFile(rhsOp, printMatrix, "out/rhsOp.txt" );
 
@@ -652,10 +660,32 @@ solver->SetOperator(*lhsOp);
 solver->SetPreconditioner(*preconditioner);
 
 solver->SetRelTol(1.0e-8);
-solver->SetAbsTol(0.0);
+solver->SetAbsTol(1.0e-10);
 solver->SetMaxIter(1000);
 solver->SetKDim(200);
 solver->SetPrintLevel(0);
+solver->iterative_mode = true;
+
+previousK.SetSize(lhsOp->Height());
+previousK = 0.0;
+
+
+Vector diagB(MB->Height());
+Vector diagE(ME->Height());
+
+MB->SpMat().GetDiag(diagB);
+ME->SpMat().GetDiag(diagE);
+
+cout << "MB diag min/max: "
+     << diagB.Min() << " "
+     << diagB.Max() << '\n';
+
+cout << "ME diag min/max: "
+     << diagE.Min() << " "
+     << diagE.Max() << '\n';
+
+
+
    }
 
 
@@ -676,14 +706,8 @@ void ImplicitSolve(const mfem::real_t dt,
      * BackwardEulerSolver has already set GetTime() to t_{n+1}.
      */
     real_t source;
-    if(!useSimplifiedModel)
-    {
-      source = SourceFunction(*zero3D, GetTime()) / (Rs * sourcePortArea);
-    }
-    else
-    {
-      source = 1.0 / sourcePortArea;
-    }
+
+    source = 0.001 / sourcePortArea;
 
     RHSe->Add(source, *M4);
 
@@ -691,9 +715,25 @@ void ImplicitSolve(const mfem::real_t dt,
      * Zero is a safe initial guess unless iterative_mode is
      * deliberately enabled.
      */
-    k = 0.0;
+    //k = 0.0;
+
+    if (havePreviousK)
+   {
+    k = previousK;
+   }
+   else
+   {
+      k = 0.0;
+   }
 
     solver->Mult(*RHS, k);
+
+
+   if (solver->GetConverged())
+   {
+      previousK = k;
+      havePreviousK = true;
+   }
 
     std::cout
         << "Outer iterations = "
@@ -749,8 +789,6 @@ int main(int argc, char *argv[])
                   "Test Compute Voltage Class.");
    args.AddOption(&testOuterProduct, "-top", "--top", "-notop", "--notop",
                   "Test Outer Product function.");
-   args.AddOption(&useSimplifiedModel, "-usm", "--usesimplifiedmodel", "-nousm", "--nousesimplifiedmodel",
-                  "Use simplified model.");
       
 
                   
@@ -812,41 +850,6 @@ MFEM_VERIFY(BFESpace->GetVSize() == BFESpace->GetTrueVSize(),
    // rebuild BGF and EGF from U.
    BGF->MakeRef(BFESpace, U, 0);
    EGF->MakeRef(EFESpace, U, bNbrDof);
-
-//
-// Test the ComputeVoltage class and exit if requested.
-//
-// Create a constant e-field using coefficient projected on EGF GridFunction.
-// Then the compute voltage shall be the lenght of the plane in the z-direction
-// multiplied by the z e-field. x and y e field component shall not contribute to the voltage.
-// 
-   if(testComputeVoltageClass)
-   {
-      ComputeVoltage *voltageInput, *voltageOutput;
-      voltageInput = new ComputeVoltage(*EGF, "plane_vin");
-      voltageOutput = new ComputeVoltage(*EGF, "plane_vout");
-
-      mfem::Vector v(3); v = 0.0; v(0)= 2.0; v(1) = 3.0; v(2) = 1.0;   // z direction
-      mfem::VectorConstantCoefficient v_coeff(v);
-      EGF->ProjectCoefficient(v_coeff);
-      cout << "Test report\n";
-      cout << voltageInput->GetVoltage() << " voltageInput->GetVoltage()\n";
-      cout << voltageOutput->GetVoltage() << " voltageOutput->GetVoltage()\n";
-      cout << "\n";
-
-      return 0; //stop the program.
-   }
-
-
-   if(testOuterProduct)
-   {
-      Vector v1(3); v1 = 0.0; v1(0) = 1.0; v1(1) = 3.0; v1(2) = 5.0; 
-      Vector v2(4); v2 = 0.0; v2(0) = 7.0; v2(1) = 11.0; v2(3) = 13.0;
-      SparseMatrix M(v1.Size(), v2.Size());
-      OuterProduct(v1, v2, M);
-      MyPrintFile(&M, printMatrix, "out/OuterProduct.txt");
-      return 0; //stop the program.
-   }
       
    //
    // Time step loops
@@ -875,6 +878,8 @@ MFEM_VERIFY(BFESpace->GetVSize() == BFESpace->GetTrueVSize(),
    cout << traceOp->GetTime() << " traceOp->GetTime()\n";
    cout << voltageInput->GetVoltage() << " voltageInput->GetVoltage()\n";
    cout << voltageOutput->GetVoltage() << " voltageOutput->GetVoltage()\n";
+   cout << BGF->Max() << " BGF->Max()\n";
+   cout << EGF->Max() << " EGF->Max()\n";
    cout << "\n";
 
    while(1)
@@ -890,6 +895,8 @@ MFEM_VERIFY(BFESpace->GetVSize() == BFESpace->GetTrueVSize(),
       cout << traceOp->GetTime() << " traceOp->GetTime()\n";
       cout << voltageInput->GetVoltage() << " voltageInput->GetVoltage()\n";
       cout << voltageOutput->GetVoltage() << " voltageOutput->GetVoltage()\n";
+      cout << BGF->Max() << " BGF->Max()\n";
+      cout << EGF->Max() << " EGF->Max()\n";
       cout << "\n";
       
       //getchar();
