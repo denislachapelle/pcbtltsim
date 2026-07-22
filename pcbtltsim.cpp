@@ -48,7 +48,7 @@ real_t fp1=NAN, fp2=NAN;   //source function parameters.
 
 real_t mu_ = 1.256637061E-6;        //permeability, air and copper.
 real_t epsilon_ = 8.8541878188E-12; //permittivity air and copper
-real_t sigma_ = 59.59E6;            //copper conductivity at 20C.
+real_t sigma_ = 6e4; //59.59E6;            //copper conductivity at 20C.
 
 
 
@@ -273,7 +273,8 @@ private:
 
     mfem::Array<int> offsets;
 
-    std::unique_ptr<mfem::GSSmoother> bSolver;
+    std::unique_ptr<mfem::CGSolver> bSolver;
+    std::unique_ptr<mfem::GSSmoother> bSmoother;
     std::unique_ptr<mfem::GSSmoother> eSolver;
     std::unique_ptr<mfem::SparseMatrix> eMatrix;
 
@@ -290,9 +291,15 @@ public:
           M3(M3_),
           offsets(offsets_)
     {
-        bSolver =
-            std::make_unique<mfem::GSSmoother>(MB.SpMat());
-
+        bSolver = std::make_unique<mfem::CGSolver>();
+         bSmoother = std::make_unique<mfem::GSSmoother>(MB.SpMat());
+bSolver->SetOperator(MB.SpMat());
+bSolver->SetPreconditioner(*bSmoother);
+bSolver->SetRelTol(1e-1);
+bSolver->SetAbsTol(0.0);
+bSolver->SetMaxIter(10);
+bSolver->SetPrintLevel(0);
+bSolver->iterative_mode = false;
             
     }
 
@@ -354,15 +361,14 @@ public:
             offsets[1],
             offsets[2] - offsets[1]);
 
-       // bSolver->Mult(xB, yB);
+        yB = 0.0;
+        bSolver->Mult(xB, yB);
        // eSolver->Mult(xE, yE);
 
-        yB = 0.0; yE = 0.0;
+         yE = 0.0;
 for (int i = 0; i < 10; i++)
 {
-    bSolver->iterative_mode = true;
     eSolver->iterative_mode = true;
-    bSolver->Mult(xB, yB);
     eSolver->Mult(xE, yE);
 }
 
@@ -645,6 +651,8 @@ for (int attr = 1; attr <= max_attr; attr++)
 
       lhsOp = new LhsOperator(ML, MR, deltaT);
 
+      
+
     preconditioner =
     new PCBPreconditioner(
         *MB,
@@ -660,10 +668,10 @@ solver->SetOperator(*lhsOp);
 solver->SetPreconditioner(*preconditioner);
 
 solver->SetRelTol(1.0e-8);
-solver->SetAbsTol(1.0e-10);
+solver->SetAbsTol(1.0e-8);
 solver->SetMaxIter(1000);
 solver->SetKDim(200);
-solver->SetPrintLevel(0);
+solver->SetPrintLevel(1);
 solver->iterative_mode = true;
 
 previousK.SetSize(lhsOp->Height());
@@ -745,7 +753,7 @@ void ImplicitSolve(const mfem::real_t dt,
         << '\n';
 
     MFEM_VERIFY(solver->GetConverged(),
-                "Outer FGMRES failed to converge.");
+                "Outer solver failed to converge.");
 }
 };
       
