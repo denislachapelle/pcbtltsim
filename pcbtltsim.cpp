@@ -15,6 +15,7 @@
 //  June 2026
 
 #include <mfem.hpp>
+#include "schurprec.hpp"
 #include "mytools.hpp"
 #include <iostream>
 #include <math.h>
@@ -30,7 +31,7 @@ string mesh_file = "trace-2.msh";
 bool printMatrix = true; // control matrix saving to file.
 bool testComputeVoltageClass = false;
 bool testOuterProduct = false;
-real_t deltaT = 0.6e-12;  //time stepping delta.
+real_t deltaT = 1e-12;  //time stepping delta.
 real_t endTime = 1e-9;
 
 int order = 2;    // basis functions order.
@@ -198,45 +199,93 @@ public:
         voltageOutputLF = voltageOutput->GetLinearForm();
     }
 
-   virtual void Mult(const Vector &x, Vector &y) const
+   virtual void Mult(const Vector &x, Vector &y) const override
    {
       MFEM_VERIFY(x.Size() == Width(), "Input vector size mismatch");
       MFEM_VERIFY(y.Size() == Height(), "Output vector size mismatch");
 
       // Perform the matrix-vector multiplication
       M3->Mult(x, y);
+   }
 
+   virtual void AddMult(const Vector &x, Vector &y, const real_t a) const override
+   {
+      MFEM_VERIFY(x.Size() == Width(), "Input vector size mismatch");
+      MFEM_VERIFY(y.Size() == Height(), "Output vector size mismatch");
 
+      // Perform the matrix-vector multiplication with scaling
+      M3->AddMult(x, y, a);
    }
 }; // End of m6Operator class.
 
-
-class LhsOperator : public Operator
+class lhs11Operator : public Operator
 {
-    private:
-        BlockOperator *ML, *MR;
-        real_t dt;
+   private:
+   BilinearForm *ME;
+   Operator *M6;
+   real_t dt;
+   public:
+   lhs11Operator(BilinearForm *ME_, Operator *M6_, real_t dt_) :
+   Operator(ME_->Height(), ME_->Width()), ME(ME_), M6(M6_), dt(dt_)
+   {
 
-    public:
-        LhsOperator(BlockOperator *ML_, BlockOperator *MR_, real_t dt_)
-            : Operator(ML_->Height(), ML_->Width()), ML(ML_), MR(MR_), dt(dt_)
-        {
-        }
+   }
 
    void SetDeltaT(real_t dt_)
    {
       dt = dt_;
    }
 
+
+   virtual void Mult(const Vector &x, Vector &y) const override
+   {
+      y = 0.0;
+      M6->AddMult(x, y, -dt);
+      ME->AddMult(x, y);
+   }
+};
+
+
+class LhsOperator : public BlockOperator
+{
+    private:
+        BlockOperator *ML, *MR;
+        lhs11Operator *lhs11;
+        real_t dt = 0.0;
+
+    public:
+        LhsOperator(BlockOperator *ML_, BlockOperator *MR_, lhs11Operator *lhs11_)
+            : BlockOperator(ML_->RowOffsets(), ML_->ColOffsets()), ML(ML_), MR(MR_), lhs11(lhs11_)
+        {
+             
+        }
+
+   void SetDeltaT(real_t dt_)
+   {
+      if(abs(dt - dt_) > 1e-15 || dt == 0.0)
+      {
+         dt = dt_;
+
+         this->SetBlock(0, 0, &(ML->GetBlock(0, 0)), ML->GetBlockCoef(0, 0));
+
+         this->SetBlock(0, 1, &(MR->GetBlock(0, 1)), -dt);
+
+         this->SetBlock(1, 0, &(MR->GetBlock(1, 0)), -dt);
+
+         lhs11->SetDeltaT(dt);
+         this->SetBlock(1, 1, lhs11);
+      }
+      
+   }
+/*
    virtual void Mult(const Vector &x, Vector &y) const
    {
       MFEM_VERIFY(x.Size() == Width(), "Input vector size mismatch");
       MFEM_VERIFY(y.Size() == Height(), "Output vector size mismatch");
 
-      ML->Mult(x, y);
-      MR->AddMult(x, y, -dt);
+      this->Mult(x, y);
    }
-
+*/
 };
 
 
@@ -262,119 +311,6 @@ void OuterProduct(Vector &v1, Vector &v2, SparseMatrix &M)
    M.Finalize();
 }
 
-
-
-class PCBPreconditioner : public mfem::Solver
-{
-private:
-    const mfem::BilinearForm &MB;
-    const mfem::BilinearForm &ME;
-    const mfem::MixedBilinearForm &M3;
-
-    mfem::Array<int> offsets;
-
-    std::unique_ptr<mfem::CGSolver> bSolver;
-    std::unique_ptr<mfem::GSSmoother> bSmoother;
-    std::unique_ptr<mfem::GSSmoother> eSolver;
-    std::unique_ptr<mfem::SparseMatrix> eMatrix;
-
-    mfem::real_t dt = 0.0;
-
-public:
-    PCBPreconditioner(const mfem::BilinearForm &MB_,
-                      const mfem::BilinearForm &ME_,
-                      const mfem::MixedBilinearForm &M3_,
-                      const mfem::Array<int> &offsets_)
-        : mfem::Solver(offsets_.Last()),
-          MB(MB_),
-          ME(ME_),
-          M3(M3_),
-          offsets(offsets_)
-    {
-        bSolver = std::make_unique<mfem::CGSolver>();
-         bSmoother = std::make_unique<mfem::GSSmoother>(MB.SpMat());
-bSolver->SetOperator(MB.SpMat());
-bSolver->SetPreconditioner(*bSmoother);
-bSolver->SetRelTol(1e-1);
-bSolver->SetAbsTol(0.0);
-bSolver->SetMaxIter(10);
-bSolver->SetPrintLevel(0);
-bSolver->iterative_mode = false;
-            
-    }
-
-    void SetDeltaT(mfem::real_t dt_)
-    {
-        if (eSolver && dt_ == dt)
-        {
-            return;
-        }
-
-        dt = dt_;
-
-        // M3 contains -sigma, so ME - dt*M3 = ME + dt*M_sigma.
-        eMatrix.reset(
-            mfem::Add(1.0,
-                      ME.SpMat(),
-                      -dt,
-                      M3.SpMat()));
-
-        MFEM_VERIFY(eMatrix != nullptr,
-                    "Failed to build electric preconditioner matrix.");
-
-        eSolver =
-            std::make_unique<mfem::GSSmoother>(*eMatrix);
-    }
-
-    void SetOperator(const mfem::Operator &) override
-    {
-        // Not needed because this preconditioner is built directly
-        // from MB, ME, and M3.
-    }
-
-    void Mult(const mfem::Vector &x,
-              mfem::Vector &y) const override
-    {
-        MFEM_VERIFY(x.Size() == Height(),
-                    "PCBPreconditioner input size mismatch.");
-
-        MFEM_VERIFY(y.Size() == Width(),
-                    "PCBPreconditioner output size mismatch.");
-
-        mfem::Vector xB(
-            const_cast<mfem::Vector &>(x),
-            offsets[0],
-            offsets[1] - offsets[0]);
-
-        mfem::Vector xE(
-            const_cast<mfem::Vector &>(x),
-            offsets[1],
-            offsets[2] - offsets[1]);
-
-        mfem::Vector yB(
-            y,
-            offsets[0],
-            offsets[1] - offsets[0]);
-
-        mfem::Vector yE(
-            y,
-            offsets[1],
-            offsets[2] - offsets[1]);
-
-        yB = 0.0;
-        bSolver->Mult(xB, yB);
-       // eSolver->Mult(xE, yE);
-
-         yE = 0.0;
-for (int i = 0; i < 10; i++)
-{
-    eSolver->iterative_mode = true;
-    eSolver->Mult(xE, yE);
-}
-
-
-    }
-};
 
 
 //
@@ -406,7 +342,7 @@ private:
    Vector *oneIn, *oneOut;
    real_t Js, Jl; 
    Vector *bRhs, *eRhs, *bLhs, *eLhs;
-   mfem::GMRESSolver *solver = nullptr;
+   mfem::FGMRESSolver *solver = nullptr;
    Vector previousK;
    bool havePreviousK = false;
 
@@ -418,7 +354,7 @@ private:
    Vector *RHS, *RHSe;
    LhsOperator *lhsOp;
 
-   PCBPreconditioner  *preconditioner;
+   SchurPreconditioner  *preconditioner;
 
   
 public:
@@ -435,6 +371,8 @@ public:
          sourcePortArea = ComputeArea(*mesh, "source_port_top");
          loadPortArea = ComputeArea(*mesh, "load_port_top");
          zero3D = new Vector(3); *zero3D = 0.0;
+
+         lhs11Operator *lhs11;
 
          bRhs = new Vector(bNbrDof);
          eRhs = new Vector(eNbrDof);
@@ -564,44 +502,6 @@ for (int attr = 1; attr <= max_attr; attr++)
       M5->Assemble();
       MyPrintFile(M5, printMatrix, "out/M5.txt");
 
-      //
-      // Compute scaling vector for MB and ME.
-      //
-
-      scaleMB = new Vector(MB->Height());
-      for (int i = 0; i < MB->Height(); i++) 
-      {
-         mfem::Array<int> cols;
-         mfem::Vector values;
-         MB->SpMat().GetRow(i, cols, values); // Extract active entries of row i
-         (*scaleMB)(i) = values.Norml1(); 
-      }
-
-      // Invert the norms to get scaling factors (handle division by zero safely)
-      for (int i = 0; i < scaleMB->Size(); i++) 
-      {
-         (*scaleMB)(i) = ((*scaleMB)(i) > 1e-15) ? (1.0 / (*scaleMB)(i)) : 0.0;
-      }
-
-
-      scaleME = new Vector(ME->Height());
-      for (int i = 0; i < ME->Height(); i++) 
-      {
-         mfem::Array<int> cols;
-         mfem::Vector values;
-         ME->SpMat().GetRow(i, cols, values); // Extract active entries of row i
-         (*scaleME)(i) = values.Norml1(); 
-      }
-
-      // Invert the norms to get scaling factors (handle division by zero safely)
-      for (int i = 0; i < scaleME->Size(); i++) 
-      {
-         (*scaleME)(i) = ((*scaleME)(i) > 1e-15) ? (1.0 / (*scaleME)(i)) : 0.0;
-      }
-
-      real_t kB =
-      std::sqrt(mu_ * epsilon_); // reference medium
-
       voltageInput = new ComputeVoltage(*EGF, "plane_vin");
       voltageOutput = new ComputeVoltage(*EGF, "plane_vout");
 
@@ -640,29 +540,25 @@ for (int attr = 1; attr <= max_attr; attr++)
  // Build the rhsOp operator, insert each block.
    // row 0 ...
       MR = new BlockOperator(*rowBlockOffsets, *colBlockOffsets);
-      kB = 1.0;
-      MR->SetBlock(0, 1, M1, 1.0/kB);
-      MR->SetBlock(1, 0, M2, kB);
+      MR->SetBlock(0, 1, M1);
+      MR->SetBlock(1, 0, M2);
       MR->SetBlock(1, 1, M6);
       // MyPrintFile(rhsOp, printMatrix, "out/rhsOp.txt" );
 
       RHS = new Vector(MR->Height());
       RHSe = new Vector(*RHS, bNbrDof, eNbrDof);
 
-      lhsOp = new LhsOperator(ML, MR, deltaT);
+      lhs11 = new lhs11Operator(ME, M6, deltaT);
 
-      
+      lhsOp = new LhsOperator(ML, MR, lhs11);
+      lhsOp->SetDeltaT(deltaT);
+    
 
     preconditioner =
-    new PCBPreconditioner(
-        *MB,
-        *ME,
-        *M3,
-        *rowBlockOffsets);
+    new SchurPreconditioner(*lhsOp);
 
-preconditioner->SetDeltaT(deltaT);
 
-solver = new mfem::GMRESSolver;
+solver = new mfem::FGMRESSolver;
 
 solver->SetOperator(*lhsOp);
 solver->SetPreconditioner(*preconditioner);
@@ -671,28 +567,11 @@ solver->SetRelTol(1.0e-8);
 solver->SetAbsTol(1.0e-8);
 solver->SetMaxIter(1000);
 solver->SetKDim(200);
-solver->SetPrintLevel(1);
+solver->SetPrintLevel(0);
 solver->iterative_mode = true;
 
 previousK.SetSize(lhsOp->Height());
 previousK = 0.0;
-
-
-Vector diagB(MB->Height());
-Vector diagE(ME->Height());
-
-MB->SpMat().GetDiag(diagB);
-ME->SpMat().GetDiag(diagE);
-
-cout << "MB diag min/max: "
-     << diagB.Min() << " "
-     << diagB.Max() << '\n';
-
-cout << "ME diag min/max: "
-     << diagE.Min() << " "
-     << diagE.Max() << '\n';
-
-
 
    }
 
@@ -703,7 +582,7 @@ void ImplicitSolve(const mfem::real_t dt,
                    mfem::Vector &k) override
 {
     lhsOp->SetDeltaT(dt);
-    preconditioner->SetDeltaT(dt);
+   
 
     /*
      * RHS = MR x.

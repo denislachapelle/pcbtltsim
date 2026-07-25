@@ -327,9 +327,34 @@ so ...
 	M_7 \, k_{n+1} = 	M_R \, U_n + F_{n+1}  
 \end{equation}\\
 
-Where $M_7 = M_L - h \, M_R $. Which is an MFEM::Operator.\\
+Where $M_7 = M_L - h \, M_R $. Which is an MFEM::Operator. LHSOperator in MFEM cpp file.\\
 
  The above equation computes $k_{n+1}$ the derivative at time $n+1$. This equation is implemented in TimeDependentOperator::ImplicitSolve function.\\
+ 
+ Now we got to write the complete equation in block matrix for so that we can later compute the preconditioner\\
+ 
+ \[
+\begin{bmatrix}
+ 	M_B & -h \, M_1\\
+ 	-h \, M_2 & M_E \, - h \, M6
+ 	\end{bmatrix}
+ 	=
+ 	\begin{bmatrix}
+ 		0 & M_1\\
+ 		M_2 & M6
+ 	\end{bmatrix}
+ 	+
+ 	\begin{bmatrix}
+ 		0\\
+ 		\frac{M_4}{R_S \, A_S}
+ 	\end{bmatrix}
+ \]
+ 
+ $M_E \, - h \, M6$ need to be an operator, lhs11.
+ 
+ 
+ 
+ 
  
  
  
@@ -520,8 +545,17 @@ Next try to scale E such the the lhs matrix MB and ME has similar value range.\\
 I will scale $B$ by $\sqrt{\mu_0 \, \epsilon_0}$ this will make B in the same order of $E$.\
 
 
+\subsection{Schur Complement Based Preconditioner }
 
+Assume the LHS is a block matrix such as :\\
+\[
+\begin{bmatrix}
+	A & B \\
+	C & D
+\end{bmatrix}
+\]
 
+to eliminate C, left  multiply first row by $A^{-1}$, then by C, now second row minus first row give for element (1,1), $D - C \, A^{-1} \, B$.\\
 
 
 
