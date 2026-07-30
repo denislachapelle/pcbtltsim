@@ -31,8 +31,8 @@ string mesh_file = "trace-2.msh";
 bool printMatrix = true; // control matrix saving to file.
 bool testComputeVoltageClass = false;
 bool testOuterProduct = false;
-real_t deltaT = 1e-12;  //time stepping delta.
-real_t endTime = 1e-9;
+real_t deltaT = 0.001e-9;  //time stepping delta.
+real_t endTime = 10e-9;
 
 int order = 2;    // basis functions order.
 
@@ -49,9 +49,9 @@ real_t fp1=NAN, fp2=NAN;   //source function parameters.
 
 real_t mu_ = 1.256637061E-6;        //permeability, air and copper.
 real_t epsilon_ = 8.8541878188E-12; //permittivity air and copper
-real_t sigma_ = 6e4; //59.59E6;            //copper conductivity at 20C.
+real_t sigma_ = 59.59E6;            //copper conductivity at 20C.
 
-
+const real_t BScaling = sqrt(mu_ * 4.0 * epsilon_)/75.0;
 
 real_t SourceFunctionGaussianPulse(const Vector x, real_t t)
 {
@@ -181,16 +181,18 @@ public:
 class m6Operator : public Operator
 {
 private:
-   SparseMatrix *M3; 
+   SparseMatrix *M3, *MABC;
    LinearForm *M4, *M5, *voltageInputLF, *voltageOutputLF;
    ComputeVoltage *voltageInput, *voltageOutput;
    real_t sourcePortArea, loadPortArea;
    real_t voltageInputWidth, voltageOutputWidth;
 
 public:
-    m6Operator(int height_, int width_, SparseMatrix *M3_, LinearForm *M4_, LinearForm *M5_,
-                 ComputeVoltage *voltageInput_, ComputeVoltage *voltageOutput_, real_t sourcePortArea_, real_t loadPortArea_)
-        : Operator(height_, width_), M3(M3_), M4(M4_), M5(M5_),
+    m6Operator(int height_, int width_, SparseMatrix *M3_, SparseMatrix *MABC_,
+                 LinearForm *M4_, LinearForm *M5_,
+                 ComputeVoltage *voltageInput_, ComputeVoltage *voltageOutput_,
+                 real_t sourcePortArea_, real_t loadPortArea_)
+        : Operator(height_, width_), M3(M3_), MABC(MABC_), M4(M4_), M5(M5_),
           voltageInput(voltageInput_), voltageOutput(voltageOutput_), sourcePortArea(sourcePortArea_), loadPortArea(loadPortArea_)
     {
         voltageInputWidth = voltageInput->GetWidth();
@@ -204,8 +206,10 @@ public:
       MFEM_VERIFY(x.Size() == Width(), "Input vector size mismatch");
       MFEM_VERIFY(y.Size() == Height(), "Output vector size mismatch");
 
-      // Perform the matrix-vector multiplication
+      // Conductive loss plus first-order absorbing boundary loss:
+      // M6 E = M3 E - MABC E.
       M3->Mult(x, y);
+      MABC->AddMult(x, y, -1.0);
    }
 
    virtual void AddMult(const Vector &x, Vector &y, const real_t a) const override
@@ -213,8 +217,9 @@ public:
       MFEM_VERIFY(x.Size() == Width(), "Input vector size mismatch");
       MFEM_VERIFY(y.Size() == Height(), "Output vector size mismatch");
 
-      // Perform the matrix-vector multiplication with scaling
+      // y += a (M3 - MABC) x.
       M3->AddMult(x, y, a);
+      MABC->AddMult(x, y, -a);
    }
 }; // End of m6Operator class.
 
@@ -243,7 +248,7 @@ class lhs11Operator : public Operator
       M6->AddMult(x, y, -dt);
       ME->AddMult(x, y);
    }
-};
+};  // end of class lhs11Operator.
 
 
 class LhsOperator : public BlockOperator
@@ -286,7 +291,7 @@ class LhsOperator : public BlockOperator
       this->Mult(x, y);
    }
 */
-};
+};   //End of class LhsOperator;
 
 
 
@@ -313,6 +318,7 @@ void OuterProduct(Vector &v1, Vector &v2, SparseMatrix &M)
 
 
 
+
 //
 // PCBTraceOperator is used to timestep, it compute X(n+1).
 //
@@ -332,7 +338,7 @@ private:
    PWVectorCoefficient *jSrcCoeff, *jLoadCoeff;
 
 
-   BilinearForm *ME, *MB;
+   BilinearForm *ME, *MB, *MABC;
    Vector *scaleMB, *scaleME;
    MixedBilinearForm  *M1, *M2, *M3;
    Operator *M6;
@@ -355,6 +361,11 @@ private:
    LhsOperator *lhsOp;
 
    SchurPreconditioner  *preconditioner;
+
+   BlockDiagonalPreconditioner *BDP;
+   DSmoother *sm00, *sm11;
+
+   SparseMatrix *Dapprox;
 
   
 public:
@@ -422,7 +433,7 @@ public:
 //
 // permeability.
 //
-      ConstantCoefficient CCOneOverMu(1.0/mu_);
+      ConstantCoefficient CCOneOverMu(BScaling * 1.0/mu_);
 
 
 
@@ -460,8 +471,9 @@ for (int attr = 1; attr <= max_attr; attr++)
       // Define the bilinear forms.
       //
             
+      ConstantCoefficient BScalingCoeff(BScaling);
       MB = new BilinearForm(BFESpace);
-      MB->AddDomainIntegrator(new VectorFEMassIntegrator(one));
+      MB->AddDomainIntegrator(new VectorFEMassIntegrator(BScalingCoeff));
       MB->Assemble();
       MB->Finalize();
       MyPrintFile(MB, printMatrix, "out/MB.txt");
@@ -492,6 +504,34 @@ for (int attr = 1; attr <= max_attr; attr++)
       M3->Finalize();
       MyPrintFile(M3, printMatrix, "out/M3.txt");
 
+      // First-order Silver-Mueller absorbing boundary condition on the
+      // boundary attribute set named "air_boundary":
+      //
+      //     n x H = -Y_air E_t,   Y_air = sqrt(epsilon_air / mu_air).
+      //
+      // In ME dE/dt = ... + M3 E - MABC E, this is a dissipative loss.
+      Array<int> &abc_attrs =
+         mesh->bdr_attribute_sets.GetAttributeSet("air_boundary");
+      MFEM_VERIFY(abc_attrs.Size() > 0,
+                  "Missing or empty boundary attribute set 'air_boundary'.");
+
+      Array<int> abc_marker =
+         mesh->bdr_attribute_sets.GetAttributeSetMarker("air_boundary");
+      ConstantCoefficient airAdmittance(std::sqrt(epsilon_ / mu_));
+
+      MABC = new BilinearForm(EFESpace);
+      MABC->AddBoundaryIntegrator(new VectorFEMassIntegrator(airAdmittance), abc_marker);
+      MABC->Assemble();
+      MABC->Finalize();
+      MyPrintFile(MABC, printMatrix, "out/MABC.txt");
+
+      // Lower-right Backward Euler block:
+      // D = ME - dt*(M3 - MABC) = ME - dt*M3 + dt*MABC.
+      SparseMatrix *DwithoutABC =
+         Add(1.0, ME->SpMat(), -deltaT, M3->SpMat());
+      Dapprox = Add(1.0, *DwithoutABC, deltaT, MABC->SpMat());
+      delete DwithoutABC;
+
       M4 = new LinearForm(EFESpace);
       M4->AddDomainIntegrator(new VectorFEDomainLFIntegrator(*jSrcCoeff));
       M4->Assemble();
@@ -511,7 +551,10 @@ for (int attr = 1; attr <= max_attr; attr++)
       // The operator is square.
       //
 
-      M6 = new m6Operator(M3->Height(), M3->Width(), &(M3->SpMat()), M4, M5, voltageInput, voltageOutput, sourcePortArea, loadPortArea);
+      M6 = new m6Operator(M3->Height(), M3->Width(),
+                           &(M3->SpMat()), &(MABC->SpMat()),
+                           M4, M5, voltageInput, voltageOutput,
+                           sourcePortArea, loadPortArea);
       
       //
       // Implement the BlockOperator for the implicit solve.
@@ -554,24 +597,32 @@ for (int attr = 1; attr <= max_attr; attr++)
       lhsOp->SetDeltaT(deltaT);
     
 
-    preconditioner =
-    new SchurPreconditioner(*lhsOp);
+     preconditioner = new SchurPreconditioner(*lhsOp, MB->SpMat(), *Dapprox);
+
+     BDP = new BlockDiagonalPreconditioner(*rowBlockOffsets);
+     sm00 = new DSmoother(MB->SpMat(), 1, 1, 10);
+     sm11 = new DSmoother(*Dapprox, 1, 1, 10);
+     BDP->SetDiagonalBlock(0, sm00);
+     BDP->SetDiagonalBlock(1, sm11);
 
 
-solver = new mfem::FGMRESSolver;
+      solver = new mfem::FGMRESSolver;
 
-solver->SetOperator(*lhsOp);
-solver->SetPreconditioner(*preconditioner);
+      solver->SetOperator(*lhsOp);
+      solver->SetPreconditioner(*preconditioner);
 
-solver->SetRelTol(1.0e-8);
-solver->SetAbsTol(1.0e-8);
-solver->SetMaxIter(1000);
-solver->SetKDim(200);
-solver->SetPrintLevel(0);
-solver->iterative_mode = true;
+      solver->SetRelTol(0);
+      solver->SetAbsTol(1.0e-10);
+      solver->SetMaxIter(1000);
+      solver->SetKDim(200);
+      solver->SetPrintLevel(1);
+      solver->iterative_mode = true;
 
-previousK.SetSize(lhsOp->Height());
-previousK = 0.0;
+
+      // Zero is a initial guess, while next steps it is previousK.
+      previousK.SetSize(lhsOp->Height());
+      previousK = 0.0;
+
 
    }
 
@@ -584,37 +635,19 @@ void ImplicitSolve(const mfem::real_t dt,
     lhsOp->SetDeltaT(dt);
    
 
-    /*
-     * RHS = MR x.
-     */
+    // RHS = MR x.
     MR->Mult(x, *RHS);
 
-    /*
-     * BackwardEulerSolver has already set GetTime() to t_{n+1}.
-     */
+    
     real_t source;
 
-    source = 0.001 / sourcePortArea;
+    source = 1.0 / sourcePortArea;
 
     RHSe->Add(source, *M4);
 
-    /*
-     * Zero is a safe initial guess unless iterative_mode is
-     * deliberately enabled.
-     */
-    //k = 0.0;
-
-    if (havePreviousK)
-   {
     k = previousK;
-   }
-   else
-   {
-      k = 0.0;
-   }
-
+   
     solver->Mult(*RHS, k);
-
 
    if (solver->GetConverged())
    {
@@ -698,6 +731,7 @@ int main(int argc, char *argv[])
    // 2. Read the mesh from the given mesh file, and refine once uniformly.
    Mesh mesh(mesh_file);
    assert(mesh.Dimension()==3); //this software works only for dimension 3.
+   //mesh.UniformRefinement();
    mesh.PrintInfo();
    MyPrintFile(&mesh, printMatrix, "out/meshprint.txt");
    
