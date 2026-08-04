@@ -130,6 +130,7 @@ _, fragment_map = gmsh.model.occ.fragment(objects, tools)
 gmsh.model.occ.synchronize()
 
 
+
 dielectric_volumes = mapped_volumes(fragment_map, 1)
 ground_volumes = mapped_volumes(fragment_map, 2)
 trace_volumes = mapped_volumes(fragment_map, 3)
@@ -138,9 +139,20 @@ load_port_volumes = mapped_volumes(fragment_map, 5)
 plane_vin = mapped_surfaces(fragment_map, 6)
 plane_vout = mapped_surfaces(fragment_map, 7)
 
+dielectric_volumes = sorted(
+    set(mapped_volumes(fragment_map, 1))
+    - set(source_port_volumes)
+    - set(load_port_volumes)
+)
+
+assert set(dielectric_volumes).isdisjoint(load_port_volumes)
+assert set(dielectric_volumes).isdisjoint(source_port_volumes)
+
 all_volumes = [tag for _, tag in gmsh.model.getEntities(3)]
 solid_volumes = set(dielectric_volumes + ground_volumes + trace_volumes + source_port_volumes + load_port_volumes)
 air_volumes = [tag for tag in all_volumes if tag not in solid_volumes]
+
+
 
 # Color all volumes
 gmsh.model.setColor([(3, v) for v in dielectric_volumes], 255, 0, 0, 255)     # Red

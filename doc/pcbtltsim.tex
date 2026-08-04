@@ -560,11 +560,27 @@ to eliminate C, left  multiply first row by $A^{-1}$, then by C, now second row 
 
 DL260729: I will normalize each of MB and ME-hM6.
 
+\newpage
+DL260801: After many optimization to speed-up the convergence, with the help of chatGPT. Plot of vin and vout x-axis is in nanosecond. Simulate about 1ns takes over 8h. The input voltage look valid but the output is not has expected. Time Step is 5 ps. The applied signal is a pure step of 1A, It may produce too wide bandwidth.
+
+\includegraphics[width=0.95\textwidth]{figures/vinvout-1.png}\\
+
+\newpage
+The next figure is with a limited rising edge, $1-e^{-t/\tau}$, $\tau$ 100ps.
 
 
+\includegraphics[width=0.95\textwidth]{figures/vinvout-2.png}\\
 
 
+DL260803: I was not using "mesh->attribute\_sets.GetAttributeSet();" correctly, it return a reference array. I made corrections , now each physical attribute have its array<int> name.\\
 
+\newpage
+
+After fixing the load\_port bridge it look much better.\\
+
+Load port DC resistance is about $27u\Omega$ expected voltage shall be 27uV but this is not the case, possibly the skin effect or other EM effects. \\
+
+\includegraphics[width=0.95\textwidth]{figures/vinvout-3.png}\\
 
 
 ====

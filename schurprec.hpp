@@ -65,12 +65,13 @@ private:
    std::unique_ptr<SchurComplement> schurComp;
    std::unique_ptr<mfem::GSSmoother> Dinv;
 
-   mutable mfem::Vector schurRhs;
+   std::unique_ptr<mfem::GMRESSolver> SCinv;
 
-   mutable mfem::Vector Ay;
+   mutable mfem::Vector schurRhs;
 
    const mfem::Operator &B;
 mutable mfem::Vector upperRhs;
+mutable mfem::Vector correction0;
 
 public:
    SchurPreconditioner(mfem::BlockOperator &bo_,

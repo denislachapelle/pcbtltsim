@@ -65,41 +65,44 @@ void SchurComplement::Mult(const Vector &x, Vector &y) const
    y.Add(-c, tempD);
 }
 
-SchurPreconditioner::SchurPreconditioner(BlockOperator &bo_,
-                                         const SparseMatrix &A_matrix,
-                                         const SparseMatrix &D_matrix)
+SchurPreconditioner::SchurPreconditioner(
+    BlockOperator &bo_,
+    const SparseMatrix &A_matrix,
+    const SparseMatrix &D_matrix)
    : mfem::Solver(bo_.Height(), bo_.Width()),
      bo(bo_),
      A(bo_.GetBlock(0, 0)),
+     B(bo_.GetBlock(0, 1)),
      C(bo_.GetBlock(1, 0)),
-     Aheight(bo_.RowOffsets()[1] - bo_.RowOffsets()[0]),
-     Dheight(bo_.RowOffsets()[2] - bo_.RowOffsets()[1]),
-     schurRhs(Dheight), B(bo_.GetBlock(0, 1)),
-     upperRhs(Aheight)
+     Aheight(bo_.RowOffsets()[1] -
+             bo_.RowOffsets()[0]),
+     Dheight(bo_.RowOffsets()[2] -
+             bo_.RowOffsets()[1]),
+     schurRhs(Dheight),
+     upperRhs(Aheight),
+     correction0(Aheight)
 {
-   MFEM_VERIFY(bo_.RowOffsets().Size() == 3 &&
-               bo_.ColOffsets().Size() == 3,
-               "SchurPreconditioner requires a 2x2 BlockOperator.");
-   MFEM_VERIFY(A_matrix.Height() == Aheight &&
-               A_matrix.Width() == Aheight,
-               "SchurPreconditioner: A_matrix has incorrect dimensions.");
-   MFEM_VERIFY(D_matrix.Height() == Dheight &&
-               D_matrix.Width() == Dheight,
-               "SchurPreconditioner: D_matrix has incorrect dimensions.");
+Ainv =
+    std::make_unique<GSSmoother>(A_matrix, 1, 20);
+Ainv->iterative_mode = false;
 
-   // Fixed, inexpensive approximation of A^{-1}.  Two GS sweeps are used.
-   Ainv = std::make_unique<GSSmoother>(A_matrix, 0, 5);
-   Ainv->iterative_mode = false;
+schurComp =
+    std::make_unique<SchurComplement>(bo, *Ainv);
 
-   schurComp = std::make_unique<SchurComplement>(bo, *Ainv);
-
-Dinv = std::make_unique<GSSmoother>(D_matrix, 0, 10);
+Dinv =
+    std::make_unique<GSSmoother>(D_matrix, 1, 10);
 Dinv->iterative_mode = false;
 
-Ay.SetSize(bo.Height());
+SCinv =
+    std::make_unique<GMRESSolver>();
 
-
-}
+SCinv->SetOperator(*schurComp);
+SCinv->SetPreconditioner(*Dinv);
+SCinv->SetRelTol(1e-1);
+SCinv->SetMaxIter(20);
+SCinv->SetKDim(20);
+SCinv->SetPrintLevel(-1);
+SCinv->iterative_mode = false;}
 
 void SchurPreconditioner::SetOperator(const Operator &op)
 {
@@ -110,52 +113,93 @@ void SchurPreconditioner::SetOperator(const Operator &op)
    // constructor. Its block coefficients are read dynamically in Mult().
 }
 
-void SchurPreconditioner::Mult(const Vector &x, Vector &y) const
+void SchurPreconditioner::Mult(
+    const Vector &x,
+    Vector &y) const
 {
-   MFEM_VERIFY(x.Size() == Width(),
-               "SchurPreconditioner input size mismatch.");
-   MFEM_VERIFY(y.Size() == Height(),
-               "SchurPreconditioner output size mismatch.");
+   MFEM_VERIFY(
+       x.Size() == Width(),
+       "SchurPreconditioner input size mismatch.");
 
-   Vector x0(const_cast<Vector &>(x), 0, Aheight);
-   Vector x1(const_cast<Vector &>(x), Aheight, Dheight);
+   MFEM_VERIFY(
+       y.Size() == Height(),
+       "SchurPreconditioner output size mismatch.");
+
+   Vector x0(const_cast<Vector &>(x),
+             0, Aheight);
+
+   Vector x1(const_cast<Vector &>(x),
+             Aheight, Dheight);
 
    Vector y0(y, 0, Aheight);
    Vector y1(y, Aheight, Dheight);
 
-   const real_t a = bo.GetBlockCoef(0, 0);
-   const real_t b = bo.GetBlockCoef(0, 1);
+   const real_t a =
+       bo.GetBlockCoef(0, 0);
 
-   MFEM_VERIFY(a != 0.0,
-               "SchurPreconditioner: A-block coefficient cannot be zero.");
+   const real_t b =
+       bo.GetBlockCoef(0, 1);
+
+   const real_t c =
+       bo.GetBlockCoef(1, 0);
+
+   MFEM_VERIFY(
+       a != 0.0,
+       "SchurPreconditioner: "
+       "A-block coefficient cannot be zero.");
 
    /*
-    * Upper-triangular block preconditioner:
+    * Step 1:
+    * t0 = (a A)^-1 x0.
     *
-    * y1 = S^{-1} x1
-    * y0 = (a A)^{-1} (x0 - b B y1)
+    * Store t0 temporarily in y0.
     */
-
-   y1 = 0.0;
-   Dinv->Mult(x1, y1);
-
-   upperRhs = x0;
-   B.AddMult(y1, upperRhs, -b);
-
    y0 = 0.0;
-   Ainv->Mult(upperRhs, y0);
+   Ainv->Mult(x0, y0);
    y0 /= a;
 
-   // Diagnostic
-   if(false) 
-   {
-      bo.Mult(y, Ay);
-      Vector Ay0(Ay, 0, Aheight);
-      Vector Ay1(Ay, Aheight, Dheight);
+   /*
+    * Step 2:
+    * schurRhs = x1 - c C t0.
+    */
+   schurRhs = x1;
+   C.AddMult(y0, schurRhs, -c);
 
-      std::cout
-         << "Ay0 norm = " << Ay0.Norml2()
-         << ", Ay1 norm = " << Ay1.Norml2()
-         << '\n';
+   /*
+    * Step 3:
+    * y1 = S^-1 schurRhs,
+    *
+    * S = d D - c C (a A)^-1 b B.
+    */
+   y1 = 0.0;
+   SCinv->Mult(schurRhs, y1);
+
+   if(true) 
+   {
+        std::cout << "Schur residual ratio = "
+                << SCinv->GetFinalNorm() / SCinv->GetInitialNorm()
+                << '\n';
+        std::cout << "Schur iterations = "
+          << SCinv->GetNumIterations()
+          << '\n';
    }
+
+   /*
+    * Step 4:
+    * correction0 =
+    *     (a A)^-1 b B y1
+    *   = (b/a) A^-1 B y1.
+    */
+   upperRhs = 0.0;
+   B.Mult(y1, upperRhs);
+
+   correction0 = 0.0;
+   Ainv->Mult(upperRhs, correction0);
+   correction0 *= b / a;
+
+   /*
+    * Final magnetic result:
+    * y0 = t0 - correction0.
+    */
+   y0 -= correction0;
 }

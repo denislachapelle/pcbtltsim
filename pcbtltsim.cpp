@@ -31,7 +31,7 @@ string mesh_file = "trace-2.msh";
 bool printMatrix = true; // control matrix saving to file.
 bool testComputeVoltageClass = false;
 bool testOuterProduct = false;
-real_t deltaT = 0.001e-9;  //time stepping delta.
+real_t deltaT = 0.01e-9;  //time stepping delta.
 real_t endTime = 10e-9;
 
 int order = 2;    // basis functions order.
@@ -171,7 +171,7 @@ public:
 
    real_t GetVoltage()
    {
-      return InnerProduct(*lf, *eField) / width;
+      return - InnerProduct(*lf, *eField) / width;
    }
 
    LinearForm *GetLinearForm() { return lf; }
@@ -389,7 +389,8 @@ public:
          eRhs = new Vector(eNbrDof);
          bLhs = new Vector(bNbrDof);
          eLhs = new Vector(eNbrDof);
-                 
+
+             
 //
 // prepare the various coefficients.
 //
@@ -399,37 +400,46 @@ public:
 //      
       Vector epsilon(BFESpace->GetMesh()->attributes.Max());
       epsilon = epsilon_;
-      Array<int> &attrs = mesh->attribute_sets.GetAttributeSet("dielectric");
-      MFEM_VERIFY(attrs.Size() == 1, "dielectric attribute set must have one attribute");
-      epsilon[attrs[0] - 1] = 4.0*epsilon_; // dielectric permittivity.
+      Array<int> &attrsDielectric = mesh->attribute_sets.GetAttributeSet("dielectric");
+      MFEM_VERIFY(attrsDielectric.Size() == 1, "dielectric attribute set must have one attribute");
+      epsilon[attrsDielectric[0] - 1] = 4.0*epsilon_; // dielectric permittivity.
       PWConstCoefficient PWCCEpsilon(epsilon);
+
+
+
 //
 // conductivity.
 //
       Vector minusSigma(BFESpace->GetMesh()->attributes.Max());
       minusSigma = 0.0;
 
-      attrs = mesh->attribute_sets.GetAttributeSet("trace");
-      MFEM_VERIFY(attrs.Size() == 1, "trace attribute set must have one attribute");
-      minusSigma[attrs[0]-1] = - sigma_;
+      Array<int> &attrsTrace = mesh->attribute_sets.GetAttributeSet("trace");
+      MFEM_VERIFY(attrsTrace.Size() == 1, "trace attribute set must have one attribute");
+      minusSigma[attrsTrace[0]-1] = - sigma_;
 
-      attrs = mesh->attribute_sets.GetAttributeSet("ground");
-      MFEM_VERIFY(attrs.Size() == 1, "ground attribute set must have one attribute");
-      minusSigma[attrs[0]-1] = - sigma_;
+      Array<int> &attrsGround = mesh->attribute_sets.GetAttributeSet("ground");
+      MFEM_VERIFY(attrsGround.Size() == 1, "ground attribute set must have one attribute");
+      minusSigma[attrsGround[0]-1] = - sigma_;
 
-      attrs = mesh->attribute_sets.GetAttributeSet("source_port");
-      MFEM_VERIFY(attrs.Size() == 1, "source_port attribute set must have one attribute");
-      minusSigma[attrs[0]-1] = 0.0; //- sigma_; 
+      Array<int> &attrsSource_port = mesh->attribute_sets.GetAttributeSet("source_port");
+      MFEM_VERIFY(attrsSource_port.Size() == 1, "source_port attribute set must have one attribute");
+      minusSigma[attrsSource_port[0]-1] = 0.0; //- sigma_; 
 
-      attrs = mesh->attribute_sets.GetAttributeSet("load_port");
-      MFEM_VERIFY(attrs.Size() == 1, "load_port attribute set must have one attribute");
-      minusSigma[attrs[0]-1] = - sigma_;
+      Array<int> &attrsLoad_port = mesh->attribute_sets.GetAttributeSet("load_port");
+      MFEM_VERIFY(attrsLoad_port.Size() == 1, "load_port attribute set must have one attribute");
+      minusSigma[attrsLoad_port[0]-1] = - sigma_;
 
-      attrs = mesh->attribute_sets.GetAttributeSet("dielectric");
-      MFEM_VERIFY(attrs.Size() == 1, "dielectric attribute set must have one attribute");
-      minusSigma[attrs[0]-1] = 0.0;
+      MFEM_VERIFY(attrsDielectric.Size() == 1, "dielectric attribute set must have one attribute");
+      minusSigma[attrsDielectric[0]-1] = 0.0;
+
+
+
+      
 
       PWConstCoefficient PWCCMinusSigma(minusSigma);
+
+
+
 //
 // permeability.
 //
@@ -638,14 +648,16 @@ void ImplicitSolve(const mfem::real_t dt,
     // RHS = MR x.
     MR->Mult(x, *RHS);
 
-    
-    real_t source;
+    const real_t tau = 100e-12;
+const real_t current =
+    1.0 - std::exp(-(GetTime() + dt) / tau);
 
-    source = 1.0 / sourcePortArea;
+const real_t source = current / sourcePortArea;
 
-    RHSe->Add(source, *M4);
+    RHSe->Add(-source, *M4);
 
     k = previousK;
+    k=0.0;
    
     solver->Mult(*RHS, k);
 
@@ -734,6 +746,8 @@ int main(int argc, char *argv[])
    //mesh.UniformRefinement();
    mesh.PrintInfo();
    MyPrintFile(&mesh, printMatrix, "out/meshprint.txt");
+
+
    
    //
    // Create the finite element space,
@@ -772,11 +786,15 @@ MFEM_VERIFY(BFESpace->GetVSize() == BFESpace->GetTrueVSize(),
    BGF->MakeRef(BFESpace, U, 0);
    EGF->MakeRef(EFESpace, U, bNbrDof);
       
+
+
+
    //
    // Time step loops
    //
    PCBTraceOperator *traceOp;
    traceOp = new PCBTraceOperator(BGF, EGF);
+
       
    Vector sourceFunctionVector(endTime/deltaT + 1);
    sourceFunctionVector=0.0;
@@ -796,12 +814,33 @@ MFEM_VERIFY(BFESpace->GetVSize() == BFESpace->GetTrueVSize(),
    voltageInput = new ComputeVoltage(*EGF, "plane_vin");
    voltageOutput = new ComputeVoltage(*EGF, "plane_vout");
 
+   std::time_t now = std::time(nullptr);
+   std::tm *lt = std::localtime(&now);
+
+   char filename[100];
+   std::strftime(filename,
+              sizeof(filename),
+              "output_%Y%m%d_%H%M%S.txt",
+              lt);
+
+   std::ofstream file(filename);
+
+    if (!file)
+    {
+        std::cerr << "Could not open output.txt\n";
+        return 1;
+    }
+
    cout << traceOp->GetTime() << " traceOp->GetTime()\n";
    cout << voltageInput->GetVoltage() << " voltageInput->GetVoltage()\n";
    cout << voltageOutput->GetVoltage() << " voltageOutput->GetVoltage()\n";
    cout << BGF->Max() << " BGF->Max()\n";
    cout << EGF->Max() << " EGF->Max()\n";
    cout << "\n";
+
+   file << traceOp->GetTime() << ", " << voltageInput->GetVoltage() << ", " << voltageOutput->GetVoltage() << endl;
+
+   mfem::StopWatch timer;
 
    while(1)
    {
@@ -811,14 +850,25 @@ MFEM_VERIFY(BFESpace->GetVSize() == BFESpace->GetTrueVSize(),
          sourceFunctionVector[sourceFunctionCounter++] = SourceFunction(Zero, time);  
       }
 
+      timer.Clear();
+      timer.Start();
       solver.Step(U, time,  deltaT);
-      
+      timer.Stop();
+
       cout << traceOp->GetTime() << " traceOp->GetTime()\n";
       cout << voltageInput->GetVoltage() << " voltageInput->GetVoltage()\n";
       cout << voltageOutput->GetVoltage() << " voltageOutput->GetVoltage()\n";
       cout << BGF->Max() << " BGF->Max()\n";
       cout << EGF->Max() << " EGF->Max()\n";
+      cout << timer.RealTime() << " RealTime()\n";
       cout << "\n";
+
+
+   file << traceOp->GetTime() << ", " 
+        << voltageInput->GetVoltage() << ", " 
+        << voltageOutput->GetVoltage() << ", " 
+        << timer.RealTime() << endl;
+
       
       //getchar();
 
