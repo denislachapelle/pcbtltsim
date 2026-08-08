@@ -606,6 +606,7 @@ for (int attr = 1; attr <= max_attr; attr++)
       lhsOp = new LhsOperator(ML, MR, lhs11);
       lhsOp->SetDeltaT(deltaT);
     
+      
 
      preconditioner = new SchurPreconditioner(*lhsOp, MB->SpMat(), *Dapprox);
 

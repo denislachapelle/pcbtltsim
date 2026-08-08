@@ -576,11 +576,25 @@ DL260803: I was not using "mesh->attribute\_sets.GetAttributeSet();" correctly, 
 
 \newpage
 
-After fixing the load\_port bridge it look much better.\\
+After fixing the load\_port bridge it look much better. The next four figures show the signals after progressing in times more and more. The simulation last for about three days.\\
 
 Load port DC resistance is about $27u\Omega$ expected voltage shall be 27uV but this is not the case, possibly the skin effect or other EM effects. \\
 
 \includegraphics[width=0.95\textwidth]{figures/vinvout-3.png}\\
+
+\includegraphics[width=0.95\textwidth]{figures/vinvout-4.png}\\
+
+\includegraphics[width=0.95\textwidth]{figures/vinvout-5.png}\\
+
+\includegraphics[width=0.95\textwidth]{figures/vinvout-6.png}\\
+
+\newpage
+The next figure has been generated with the parallel version, "mpirun -np 4 ./pcbtltsimp -dt 0.002e-9".\\
+
+Each 2ps time step takes about 6s of real time. adding processor over 4 do no help.\\
+
+\includegraphics[width=0.95\textwidth]{figures/vinvout-7.png}\\
+
 
 
 ====
