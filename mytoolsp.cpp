@@ -22,12 +22,12 @@ void CleanOutDirP(MPI_Comm comm, const std::string &directory)
    if (myid == 0)
    {
       const std::string command = "rm -f " + directory + "/*";
-      std::system(command.c_str());
+      int ret = std::system(command.c_str());
    }
    MPI_Barrier(comm);
 }
 
-void PGlvis(int myid,
+void PGlvis(int plotCount, int myid,
             int num_procs,
             ParMesh *mesh,
             ParGridFunction *gf,
@@ -45,7 +45,9 @@ void PGlvis(int myid,
             << "window_title '" << title << "'"
             << keys << std::flush;
 
-   const std::string filename = RankFileName("glvis/" + title + ".gf", myid);
+   // used with glvis -np x -m <mesh file> -g <solution file>
+
+   const std::string filename = RankFileName("glvis/" + title + std::to_string(plotCount) + ".gf", myid);
    std::ofstream out(filename);
    out.precision(precision);
    gf->Save(out);
