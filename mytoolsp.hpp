@@ -9,8 +9,7 @@ std::string RankFileName(const std::string &base, int rank);
 
 void CleanOutDirP(MPI_Comm comm, const std::string &directory = "out");
 
-void PGlvis(int plotCount,
-            int myid,
+void PGlvis(int myid,
             int num_procs,
             mfem::ParMesh *mesh,
             mfem::ParGridFunction *gf,

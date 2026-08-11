@@ -1,6 +1,5 @@
 #include "schurprecp.hpp"
 
-
 using mfem::BlockOperator;
 using mfem::GMRESSolver;
 using mfem::HypreParMatrix;
@@ -59,8 +58,7 @@ SchurPreconditionerP::SchurPreconditionerP(
    MPI_Comm comm_,
    BlockOperator &bo_,
    const HypreParMatrix &A_matrix,
-   const HypreParMatrix &S_matrix,
-   mfem::ParFiniteElementSpace &E_fespace)
+   const HypreParMatrix &D_matrix)
    : mfem::Solver(bo_.Height(), bo_.Width()),
      comm(comm_),
      myid(0),
@@ -79,15 +77,27 @@ SchurPreconditionerP::SchurPreconditionerP(
    // Hypre's l1 block Gauss-Seidel/SSOR is the parallel replacement for the
    // serial GSSmoother. The sweep counts match the tuned serial version.
    Ainv = std::make_unique<HypreSmoother>(
-      A_matrix, HypreSmoother::l1GS, 20);
+      A_matrix, HypreSmoother::l1GS, 3);
    Ainv->iterative_mode = false;
 
    schurComp = std::make_unique<SchurComplementP>(bo, *Ainv);
 
-   // AMS is designed for H(curl) systems. S_matrix is the assembled
-   // approximation D + (dt^2/mu) Curl^T Curl on the electric ND space.
-   Sprec = std::make_unique<mfem::HypreAMS>(S_matrix, &E_fespace);
-   Sprec->SetPrintLevel(0);
+   Dinv = std::make_unique<HypreSmoother>(
+      D_matrix, HypreSmoother::l1GS, 3);
+   Dinv->iterative_mode = false;
+
+   SCinv = std::make_unique<GMRESSolver>(comm);
+
+   // Attach the matrix-free operator before the fixed D-block preconditioner;
+   // this avoids asking HypreSmoother to rebuild itself from SchurComplementP.
+   SCinv->SetOperator(*schurComp);
+   SCinv->SetPreconditioner(*Dinv);
+   SCinv->SetRelTol(2.0e-1);
+   SCinv->SetAbsTol(0.0);
+   SCinv->SetMaxIter(12);
+   SCinv->SetKDim(12);
+   SCinv->SetPrintLevel(-1);
+   SCinv->iterative_mode = false;
 }
 
 void SchurPreconditionerP::SetOperator(const Operator &op)
@@ -122,19 +132,7 @@ void SchurPreconditionerP::Mult(const Vector &x, Vector &y) const
 
    // y1 = S^-1 rS.
    y1 = 0.0;
-   Sprec->Mult(schurRhs, y1);
-
-   if (myid == 0 && false)
-{
-   std::cout
-      << "Schur iterations = "
-      << SCinv->GetNumIterations()
-      << ", rel residual = "
-      << SCinv->GetFinalNorm() / SCinv->GetInitialNorm()
-      << ", converged = "
-      << SCinv->GetConverged()
-      << '\n';
-}
+   SCinv->Mult(schurRhs, y1);
 
    // y0 = t0 - (a A)^-1 b B y1.
    upperRhs = 0.0;
