@@ -253,7 +253,7 @@ private:
    std::unique_ptr<HypreParMatrix> M2;
    std::unique_ptr<HypreParMatrix> M3;
    std::unique_ptr<HypreParMatrix> MABC;
-   std::unique_ptr<HypreParMatrix> Sapprox;
+   std::unique_ptr<HypreParMatrix> Dapprox;
 
    std::unique_ptr<M6OperatorP> M6;
    std::unique_ptr<Lhs11OperatorP> lhs11;
@@ -406,34 +406,24 @@ public:
          MABC.reset(form.ParallelAssemble());
       }
 
-      // Physics-based approximation to the electric Schur complement:
-      //
-      //   S = D - (-dt M2) MB^{-1} (-dt M1)
-      //     ≈ D + (dt^2/mu) Curl^T Curl.
-      //
-      // The BScaling factors in MB and M2 cancel in this approximation.
-      // This H(curl) operator is used only to precondition the matrix-free
-      // Schur complement; the actual LHS operator is unchanged.
+      // Assemble the fixed-Dt lower-right matrix directly, avoiding parallel
+      // sparse-matrix additions with potentially different off-diagonal maps:
+      // D = ME - dt*M3 + dt*MABC.
       {
-         Vector sDomainCoeff(epsilon);
-         sDomainCoeff.Add(-assembledDt, minusSigma);
-         PWConstCoefficient pwSDomain(sDomainCoeff);
-
-         ConstantCoefficient sBoundaryCoeff(
+         Vector dDomainCoeff(epsilon);
+         dDomainCoeff.Add(-assembledDt, minusSigma);
+         PWConstCoefficient pwDDomain(dDomainCoeff);
+         ConstantCoefficient dBoundaryCoeff(
             assembledDt * std::sqrt(epsilon_ / mu_));
-         ConstantCoefficient sCurlCoeff(
-            assembledDt * assembledDt / mu_);
 
          ParBilinearForm form(&EFESpace);
          form.AddDomainIntegrator(
-            new VectorFEMassIntegrator(pwSDomain));
-         form.AddDomainIntegrator(
-            new CurlCurlIntegrator(sCurlCoeff));
+            new VectorFEMassIntegrator(pwDDomain));
          form.AddBoundaryIntegrator(
-            new VectorFEMassIntegrator(sBoundaryCoeff), abcMarker);
+            new VectorFEMassIntegrator(dBoundaryCoeff), abcMarker);
          form.Assemble();
          form.Finalize();
-         Sapprox.reset(form.ParallelAssemble());
+         Dapprox.reset(form.ParallelAssemble());
       }
 
       if (printMatrix)
@@ -444,7 +434,7 @@ public:
          M2->Print("out/M2p");
          M3->Print("out/M3p");
          MABC->Print("out/MABCp");
-         Sapprox->Print("out/Sapproxp");
+         Dapprox->Print("out/Dapproxp");
       }
 
       // Parallel true-DOF source vector.
@@ -490,15 +480,15 @@ public:
       previousK = 0.0;
 
       preconditioner = std::make_unique<SchurPreconditionerP>(
-         comm, *lhsOp, *MB, *Sapprox, EFESpace);
+         comm, *lhsOp, *MB, *Dapprox);
 
       linearSolver = std::make_unique<FGMRESSolver>(comm);
       linearSolver->SetOperator(*lhsOp);
       linearSolver->SetPreconditioner(*preconditioner);
-      linearSolver->SetRelTol(1.0e-6);
+      linearSolver->SetRelTol(0.0);
       linearSolver->SetAbsTol(1.0e-10);
       linearSolver->SetMaxIter(1000);
-      linearSolver->SetKDim(100);
+      linearSolver->SetKDim(150);
       linearSolver->SetPrintLevel(1);
       linearSolver->iterative_mode = true;
    }
@@ -517,7 +507,7 @@ public:
                       const Vector &x,
                       Vector &k) override
    {
-      // Sapprox and HypreAMS are assembled for a fixed timestep.
+      // Dapprox and its HypreSmoother are assembled for a fixed timestep.
       const real_t dt_error = std::abs(dt - assembledDt);
       MFEM_VERIFY(dt_error <= 1.0e-12 * std::max(assembledDt, real_t(1.0e-30)),
                   "PCBTraceOperatorP currently requires a fixed timestep.");
@@ -600,13 +590,14 @@ int main(int argc, char *argv[])
    }
    if (myid == 0) { args.PrintOptions(cout); }
 
-   CleanOutDirP(comm, "out");
-   CleanOutDirP(comm, "glvis");
-   
+   CleanOutDirP(comm);
 
    Mesh serialMesh(mesh_file, 1, 1);
    MFEM_VERIFY(serialMesh.Dimension() == 3,
                "This software requires a three-dimensional mesh.");
+               
+   //serialMesh.UniformRefinement();
+
 
    if (myid == 0) { serialMesh.PrintInfo(); }
 
@@ -618,13 +609,10 @@ MPI_Barrier(comm);
 
 ParMesh pmesh(comm, serialMesh);
 
-pmesh.UniformRefinement();
-
 std::cout << "Rank " << myid
           << ": after ParMesh constructor\n"
           << std::flush;
 
-     pmesh.Save("glvis/" + mesh_file);   
    
 
    MFEM_VERIFY(order >= 2, "Order must be at least two.");
@@ -734,8 +722,7 @@ if (myid == 0)
 
    if(myid == 0)
    {
-      file << traceOp.GetTime() << ", " << vin << ", " << vout << ", " << "0.0" << endl;
-
+      file << traceOp.GetTime() << ", " << vin << ", " << vout << endl;
    }
 
    mfem::StopWatch timer;
@@ -777,9 +764,9 @@ if (myid == 0)
 
       if (vis != 0 && time / plotTimeInterval > plotCount)
       {
-         PGlvis(plotCount, myid, num_procs, &pmesh, &EGF,
+         PGlvis(myid, num_procs, &pmesh, &EGF,
                 "EGFp", 8, " keys 'caRR'");
-         PGlvis(plotCount, myid, num_procs, &pmesh, &BGF,
+         PGlvis(myid, num_procs, &pmesh, &BGF,
                 "BGFp", 8, " keys 'caRR'");
          plotCount++;
       }

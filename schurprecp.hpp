@@ -38,8 +38,7 @@ public:
 
 /**
  * Parallel block-factorization preconditioner. HypreSmoother approximates
- * A^{-1}. An MPI-aware inner GMRES approximates S^{-1}, preconditioned by
- * HypreAMS applied to a physics-based H(curl) approximation of S.
+ * A^{-1} and D^{-1}; an MPI-aware inner GMRES approximates S^{-1}.
  */
 class SchurPreconditionerP : public mfem::Solver
 {
@@ -57,7 +56,7 @@ private:
 
    std::unique_ptr<mfem::HypreSmoother> Ainv;
    std::unique_ptr<SchurComplementP> schurComp;
-   std::unique_ptr<mfem::HypreAMS> Sprec;
+   std::unique_ptr<mfem::HypreSmoother> Dinv;
    std::unique_ptr<mfem::GMRESSolver> SCinv;
 
    mutable mfem::Vector schurRhs;
@@ -68,8 +67,7 @@ public:
    SchurPreconditionerP(MPI_Comm comm_,
                         mfem::BlockOperator &bo_,
                         const mfem::HypreParMatrix &A_matrix,
-                        const mfem::HypreParMatrix &S_matrix,
-                        mfem::ParFiniteElementSpace &E_fespace);
+                        const mfem::HypreParMatrix &D_matrix);
 
    void SetOperator(const mfem::Operator &op) override;
 
