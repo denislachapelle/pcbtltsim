@@ -96,7 +96,7 @@ SchurPreconditionerP::SchurPreconditionerP(
    SCinv->SetAbsTol(0.0);
    SCinv->SetMaxIter(12);
    SCinv->SetKDim(12);
-   SCinv->SetPrintLevel(-1);
+   SCinv->SetPrintLevel(1);
    SCinv->iterative_mode = false;
 }
 

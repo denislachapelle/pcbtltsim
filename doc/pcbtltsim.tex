@@ -591,10 +591,17 @@ Load port DC resistance is about $27u\Omega$ expected voltage shall be 27uV but 
 \newpage
 The next figure has been generated with the parallel version, "mpirun -np 4 ./pcbtltsimp -dt 0.002e-9".\\
 
-Each 2ps time step takes about 6s of real time. adding processor over 4 do no help.\\
+Each 2ps time step takes about 6s of real time. adding processor over 7 do no help much.\\
 
 \includegraphics[width=0.95\textwidth]{figures/vinvout-7.png}\\
 
+
+DL260811: I revert to the first working parallel version.
+
+
+
+
+==
 
 
 ====

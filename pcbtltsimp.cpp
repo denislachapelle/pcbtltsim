@@ -486,7 +486,7 @@ public:
       linearSolver->SetOperator(*lhsOp);
       linearSolver->SetPreconditioner(*preconditioner);
       linearSolver->SetRelTol(0.0);
-      linearSolver->SetAbsTol(1.0e-10);
+      linearSolver->SetAbsTol(1.0e-4);
       linearSolver->SetMaxIter(1000);
       linearSolver->SetKDim(150);
       linearSolver->SetPrintLevel(1);
@@ -515,7 +515,7 @@ public:
       lhsOp->SetDeltaT(dt);
       MR->Mult(x, *RHS);
 
-      const real_t tau = 100.0e-12;
+      const real_t tau = 500.0e-12;
       const real_t current = 1.0 - std::exp(-(GetTime() + dt) / tau);
       const real_t source = current / sourcePortArea;
       RHS->GetBlock(1).Add(-source, sourceTrue);
@@ -722,7 +722,7 @@ if (myid == 0)
 
    if(myid == 0)
    {
-      file << traceOp.GetTime() << ", " << vin << ", " << vout << endl;
+      file << traceOp.GetTime() << ", " << vin << ", " << vout << ", 0" << endl;
    }
 
    mfem::StopWatch timer;
@@ -764,9 +764,9 @@ if (myid == 0)
 
       if (vis != 0 && time / plotTimeInterval > plotCount)
       {
-         PGlvis(myid, num_procs, &pmesh, &EGF,
+         PGlvis(plotCount, myid, num_procs, &pmesh, &EGF,
                 "EGFp", 8, " keys 'caRR'");
-         PGlvis(myid, num_procs, &pmesh, &BGF,
+         PGlvis(plotCount, myid, num_procs, &pmesh, &BGF,
                 "BGFp", 8, " keys 'caRR'");
          plotCount++;
       }
