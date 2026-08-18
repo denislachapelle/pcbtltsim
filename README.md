@@ -1,61 +1,188 @@
-# PCB Trace 3D Transient Simulation (`pcbtltsim`)
+# PCB Trace 3D Transient Simulation
 
-`pcbtltsim` is a research and development program for simulating the transient electromagnetic response of a printed-circuit-board trace in three dimensions with [MFEM](https://mfem.org/).
+This repository contains experimental programs for simulating the transient
+electromagnetic response of a three-dimensional PCB trace with
+[MFEM](https://mfem.org/):
 
-The model uses a full-wave, first-order Maxwell formulation with:
+- `pcbtltsim`: serial implementation;
+- `pcbtltsimp`: parallel implementation using MPI and hypre.
 
-- the electric field **E** represented with Nédélec `H(curl)` finite elements;
-- the magnetic flux density **B** represented with Raviart–Thomas `H(div)` finite elements;
-- Backward Euler time integration;
-- conductive copper regions and dielectric/air material regions;
-- a first-order absorbing boundary condition on the external air boundary;
-- input and output voltage extraction from named measurement planes;
-- a block FGMRES solver with a matrix-free Schur-complement preconditioner.
-
-Currently a serial implementation, in future a parr implementation will be done.
+The parallel program is the actively developed implementation described below.
 
 ## Status
 
-This is experimental simulation software under active development. It is not yet a validated replacement for a commercial electromagnetic field solver. Results should be checked for mesh convergence, timestep convergence, conservation, port-model correctness, and agreement with an analytical or reference solution.
+This is research and development software. It is not yet a validated replacement
+for a commercial electromagnetic field solver. Results should be checked for
+mesh and timestep convergence, port-model correctness, conservation, and
+agreement with an analytical or reference solution.
 
-## Governing equations
+Important current limitations:
 
-The implemented first-order Maxwell system is based on
+- `Rs` and `Rl` are accepted as command-line options but are not yet used in the
+  field equations.
+- `load_port` is modeled as a conductive copper region, not as a 50-ohm load.
+- The staggered time integrator is conditionally stable. A timestep of `1e-12 s`
+  is unstable on the supplied `trace-2.msh` mesh. Runs have been stable with
+  `1e-13 s`; timestep convergence should still be verified.
+- The magnetic grid function is scaled by `BScaling` and is therefore not
+  directly expressed in teslas.
 
-```text
-∂B/∂t = -curl(E)
+## Formulation
 
-ε ∂E/∂t = curl(μ⁻¹ B) - σE - Js
-```
-
-where:
-
-- `E` is the electric field;
-- `B` is the magnetic flux density;
-- `ε` is permittivity;
-- `μ` is permeability;
-- `σ` is electrical conductivity;
-- `Js` is the impressed source-current density.
-
-The external `air_boundary` uses a first-order Silver–Müller-type absorbing term. In the current implementation, the electric-field loss operator is
+The program solves the first-order Maxwell system
 
 ```text
-M6 = M3 - MABC
+partial(B)/partial(t) = -curl(E)
+
+epsilon partial(E)/partial(t) = curl(mu^-1 B) - sigma E - Js
 ```
 
-and the lower-right Backward Euler block is
+using:
+
+- Nedelec `H(curl)` elements for the electric field `E`;
+- Raviart-Thomas `H(div)` elements for the magnetic field `B`;
+- relative permittivity 4 in the `dielectric` region and 1 elsewhere;
+- copper conductivity in `trace`, `ground`, and `load_port`;
+- a first-order Silver-Muller absorbing term on `air_boundary`;
+- a current-density source in `source_port`.
+
+The source current is a rising exponential:
 
 ```text
-D = ME - Δt(M3 - MABC)
-  = ME - Δt M3 + Δt MABC.
+I(t) = 1 - exp(-t / tau),    tau = 400 ps
 ```
 
-The implicit block system has the form
+and is normalized by the area of `source_port_top`.
+
+## Time integration and linear solvers
+
+`pcbtltsimp` uses a sequential staggered update. First, the magnetic field is
+advanced using the old electric field:
 
 ```text
-[ MB       -Δt M1 ] [ kB ] = RHSB
-[ -Δt M2       D ] [ kE ]   RHSE
+MB B^(n+1) = MB B^n + dt CEB E^n
 ```
 
-where `k = dU/dt` is returned to MFEM's `BackwardEulerSolver`.
+The electric field is then advanced using the new magnetic field:
 
+```text
+(ME - dt Msigma + dt MABC) E^(n+1)
+    = ME E^n + dt CBE B^(n+1) - dt Js
+```
+
+Conductivity and the absorbing-boundary term are fully implicit. The complete
+electric left-hand matrix is assembled in one `ParBilinearForm`; this avoids
+adding hypre ParCSR matrices with incompatible off-diagonal column maps on
+multiple MPI ranks.
+
+Both fixed systems are solved with conjugate gradients and a hypre Jacobi
+smoother. The previous field is reused as the initial guess for the next solve.
+The current stopping criteria are absolute tolerances of `1e-7` for `E` and
+`1e-9` for `B`, with at most 1000 iterations.
+
+The electric equation is uniformly scaled by `1/epsilon_` to keep its numerical
+coefficients away from very small physical permittivity values. This does not
+change the exact solution or condition number. `BScaling` is a change of
+magnetic variable that must be applied consistently to both `MB` and `CBE`.
+
+## Mesh requirements
+
+The input must be a three-dimensional MFEM-readable mesh containing these named
+volume attribute sets:
+
+```text
+air
+dielectric
+trace
+ground
+source_port
+load_port
+```
+
+It must also contain these named boundary sets:
+
+```text
+air_boundary
+source_port_top
+plane_vin
+plane_vout
+```
+
+The supplied `trace-2.msh` is generated by `trace-2.py` using Gmsh and is the
+default mesh.
+
+## Building
+
+The build expects C++17, MPI, a parallel MFEM build, hypre, METIS,
+SuiteSparse, BLAS, and LAPACK. The paths in `makefile` are currently configured
+for the local MFEM trees used by this project.
+
+Build the parallel executable with:
+
+```bash
+make pcbtltsimp
+```
+
+Build both serial and parallel executables with:
+
+```bash
+make
+```
+
+## Running
+
+A recommended parallel run is:
+
+```bash
+mpirun -np 2 ./pcbtltsimp -dt 1e-13 -et 3e-9 -vis 0
+```
+
+Use `./pcbtltsimp -h` to display all options. The principal options are:
+
+| Option | Default | Meaning |
+|---|---:|---|
+| `-m`, `--mesh` | `trace-2.msh` | Input mesh |
+| `-o`, `--order` | `2` | Electric finite-element order; must be at least 2 |
+| `-dt`, `--deltaT` | `1e-12` | Timestep in seconds; use a smaller value for stability |
+| `-et`, `--endTime` | `3e-9` | Final time in seconds |
+| `-vis`, `--visualisation` | `2` | Zero disables GLVis; any nonzero value enables it |
+| `-Rs`, `--source-impedance` | `50` | Reserved; currently unused |
+| `-Rl`, `--load-impedance` | `50` | Reserved; currently unused |
+
+The default timestep reflects the current source code but is not recommended
+for `trace-2.msh`. Explicitly pass `-dt 1e-13` unless a convergence study
+supports another value.
+
+## Output
+
+Rank zero writes a timestamped CSV-like text file:
+
+```text
+output_YYYYMMDD_HHMMSS.txt
+```
+
+Each row contains:
+
+```text
+time, input_voltage, output_voltage, step_wall_time
+```
+
+Values are currently saved approximately every `0.01 ns`. Input and output
+voltages are surface-averaged tangential electric-field measurements on
+`plane_vin` and `plane_vout`.
+
+When visualization is enabled, the program sends parallel solutions to GLVis
+on `localhost:19916` and saves per-rank grid-function files below `glvis/`.
+The `out/` directory is cleared at program startup.
+
+## Practical notes
+
+- For this relatively small mesh, one MPI rank can be faster than two because
+  communication overhead may dominate. Benchmark the intended configuration.
+- Solver iteration printing is expensive during long runs. Reduce it further
+  when profiling if the current settings still produce unwanted output.
+- Investigate small output voltages with timestep refinement, mesh refinement,
+  and tighter linear-solver tolerances.
+- Increasing the timestep beyond the staggered stability limit requires a
+  coupled implicit Maxwell update; changing CG tolerances cannot cure CFL
+  instability.
