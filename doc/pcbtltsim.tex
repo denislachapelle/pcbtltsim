@@ -36,6 +36,8 @@ For a first version the PCB model will be done directly in GMSH but ultimately t
 
 The resulting signal at different points on the traces will be plotted using gnuplot.\\
 
+DL260812: A serial version works with a current source and a shorted load. A parallel version work the same too. But both are too slow to scale. I will work on a version where the time stepping is staggered, E and B are stepped one by one and offset by $\frac{1}{2}$ sample.
+
 \section{Theory}
 
 \subsection{The Maxwell Equations}
@@ -168,7 +170,7 @@ Trial functions for B-field are Raviart-Thomas.\\
 
 \begin{equation}
 	{\color{red}
-	M_B \, \frac{\partial B}{\partial t} = M_1 \, E
+	M_B \, \frac{\partial B}{\partial t} = C_{EB} \, E
 }
 \end{equation}
 
@@ -190,8 +192,8 @@ Trial functions for B-field are Raviart-Thomas.\\
 \begin{equation}
 \begin{aligned}
 	{\color{red}
-	M_E \, \frac{\partial E}{\partial t} = M_2 \, B + M_3 \, E 
-	- M_4 \, J_{S} -  M_5 \, J_L
+	M_E \, \frac{\partial E}{\partial t} = C_{BE} \, B + M_\sigma \, E 
+	- LF_S \, J_{S} -  LF_L \, J_L
 }
 \end{aligned}
 \end{equation}\\
@@ -209,28 +211,28 @@ Then equation 21 becomes ...
 \begin{equation}
 \begin{aligned}
 	M_E \, \frac{\partial E}{\partial t} =
-	M_2 \, B +
-	M_3 \, E \\
-	- M_4 \, \frac{V_S}{R_s A_{S}} + M4 \, \frac{p_{in}^T \, E}{W R_S A_{S}}\\
-	 + M_5 \, \frac{p_{out}^T \, E}{W R_L A}
+	C_{BE} \, B +
+	M_\sigma \, E \\
+	- LF_S \, \frac{V_S}{R_s A_{S}} + M4 \, \frac{p_{in}^T \, E}{W R_S A_{S}}\\
+	 + LF_L \, \frac{p_{out}^T \, E}{W R_L A}
     + Boundary
 \end{aligned}
 \end{equation}\\
 
 \begin{equation}
 	\begin{aligned}
-		M_E \, \frac{\partial E}{\partial t} = M_2 \, B +\\
-		(M_3 + M4 \, \frac{p_{in}^T}{W R_S A_{S}} + M_5 \, \frac{p_{out}^T }{W R_L A}) \, E \\
-		- M_4 \, \frac{V_S}{R_s A_{S}} 
+		M_E \, \frac{\partial E}{\partial t} = C_{BE} \, B +\\
+		(M_\sigma + M4 \, \frac{p_{in}^T}{W R_S A_{S}} + LF_L \, \frac{p_{out}^T }{W R_L A}) \, E \\
+		- LF_S \, \frac{V_S}{R_s A_{S}} 
 		+ Boundary
 	\end{aligned}
 \end{equation}\\
 
 \begin{equation}
 	\begin{aligned}
-		M_E \, \frac{\partial E}{\partial t} = M_2 \, B +
+		M_E \, \frac{\partial E}{\partial t} = C_{BE} \, B +
 		M_6 \, E \\
-		- M_4 \, \frac{V_S}{R_s A_{S}} 
+		- LF_S \, \frac{V_S}{R_s A_{S}} 
 		+ Boundary
 	\end{aligned}
 \end{equation}\\
@@ -239,19 +241,19 @@ Then equation 21 becomes ...
 
 $M_B$: BilinearForm with VectorFEMassIntegrator, with scalar coeff of 1.0.
 
-$M_1$: MixedBilinearForm with MixedVectorCurlIntegrator, with scalar coefficient of -1.0. Note the curl operate on E-field, not on test function.\\
+$C_{EB}$: MixedBilinearForm with MixedVectorCurlIntegrator, with scalar coefficient of -1.0. Note the curl operate on E-field, not on test function.\\
 
 $M_E$: BilinearForm with VectorFEMassIntegrator, with scalar coeff of $\epsilon$.
 
-$M_2$: MixedBilinearForm with MixedVectorWeakCurlIntegrator, with scalar coeff $\mu^{-1}$.
+$C_{BE}$: MixedBilinearForm with MixedVectorWeakCurlIntegrator, with scalar coeff $\mu^{-1}$.
 
-$M_3$: MixedBilinearForm with MixedVectorMassIntegrator, with scalar coeff $-\sigma$.
+$M_\sigma$: MixedBilinearForm with MixedVectorMassIntegrator, with scalar coeff $-\sigma$.
 
-$M_4$: LinearForm with VectorFEDomainLFIntegrator, with piecewise constant coefficiient all $0$ except $[0.0, 0.0, 1.0]$ in the source volume.
+$LF_S$: LinearForm with VectorFEDomainLFIntegrator, with piecewise constant coefficiient all $0$ except $[0.0, 0.0, 1.0]$ in the source volume.
 
-$M_5$: LinearForm with VectorFEDomainLFIntegrator, with piecewise constant coefficiient all $0$ except $[0.0, 0.0, 1.0]$ in the load volume.
+$LF_L$: LinearForm with VectorFEDomainLFIntegrator, with piecewise constant coefficiient all $0$ except $[0.0, 0.0, 1.0]$ in the load volume.
 
-$M_6$: Is an MFEM::Operator implementing the action of $M_3 + M4 \, \frac{p_{in}^T}{W R_S A_{S}} + M_5 \, \frac{p_{out}^T }{W R_L A}$\\
+$M_6$: Is an MFEM::Operator implementing the action of $M_\sigma + M4 \, \frac{p_{in}^T}{W R_S A_{S}} + LF_L \, \frac{p_{out}^T }{W R_L A}$\\
 
 
 DL260701: I suspect sigma (conductivity) shall be zero in port\_in and port\_out since J is forced.
@@ -278,8 +280,8 @@ M_L = \begin{bmatrix}
 
 \[
 M_R = \begin{bmatrix}
-	0 & M_1\\
-	M_2 & M_6
+	0 & C_{EB}\\
+	C_{BE} & M_6
 \end{bmatrix}
 \],
 
@@ -287,7 +289,7 @@ M_R = \begin{bmatrix}
 \[
 F = \begin{bmatrix}
 	0 \\
-	\frac{M_4}{R_S \, A_S}
+	\frac{LF_S}{R_S \, A_S}
 \end{bmatrix}
 \],
 
@@ -335,18 +337,18 @@ Where $M_7 = M_L - h \, M_R $. Which is an MFEM::Operator. LHSOperator in MFEM c
  
  \[
 \begin{bmatrix}
- 	M_B & -h \, M_1\\
- 	-h \, M_2 & M_E \, - h \, M6
+ 	M_B & -h \, C_{EB}\\
+ 	-h \, C_{BE} & M_E \, - h \, M6
  	\end{bmatrix}
  	=
  	\begin{bmatrix}
- 		0 & M_1\\
- 		M_2 & M6
+ 		0 & C_{EB}\\
+ 		C_{BE} & M6
  	\end{bmatrix}
  	+
  	\begin{bmatrix}
  		0\\
- 		\frac{M_4}{R_S \, A_S}
+ 		\frac{LF_S}{R_S \, A_S}
  	\end{bmatrix}
  \]
  
@@ -372,16 +374,16 @@ Where $M_7 = M_L - h \, M_R $. Which is an MFEM::Operator. LHSOperator in MFEM c
  
  
  \begin{equation}
- 	M_B \, kb_{n+1} = 	M_1 \, E_{n+1}  
+ 	M_B \, kb_{n+1} = 	C_{EB} \, E_{n+1}  
  \end{equation}\\
  
  \begin{equation}
  	\begin{aligned}
  		M_E \, ke_{n+1} =
- 		M_2 \, B_{n+1} +
- 		M_3 \, E_{n+1} \\
- 		- M_4 \, ONES_{E} \frac{VS_{n+1}}{R_s A_{S}} + M4 \, ONES_E \frac{p_{in}^T \, E_{n+1}}{W R_S A_{S}}\\
- 		- M_5 \, ONES_{E} \frac{p_{out}^T \, E_{n+1}}{W R_L A}
+ 		C_{BE} \, B_{n+1} +
+ 		M_\sigma \, E_{n+1} \\
+ 		- LF_S \, ONES_{E} \frac{VS_{n+1}}{R_s A_{S}} + M4 \, ONES_E \frac{p_{in}^T \, E_{n+1}}{W R_S A_{S}}\\
+ 		- LF_L \, ONES_{E} \frac{p_{out}^T \, E_{n+1}}{W R_L A}
  		+ Boundary
  	\end{aligned}
  \end{equation}\\
@@ -389,16 +391,16 @@ Where $M_7 = M_L - h \, M_R $. Which is an MFEM::Operator. LHSOperator in MFEM c
  we know that $E_{n+1} = E_{n} + h \, ke_{n+1} $ and  $B_{n+1} = B_{n} + h \, kb_{n+1} $ so we can replace the $E_{n+1}$ and $B_{n+1}$.\\
  
   \begin{equation}
- 	M_B \, kb_{n+1} = 	M_1 \, E_{n} + M_1 \, h \, ke_{n+1}) 
+ 	M_B \, kb_{n+1} = 	C_{EB} \, E_{n} + C_{EB} \, h \, ke_{n+1}) 
  \end{equation}\\
  
  \begin{equation}
  	\begin{aligned}
  		M_E \, ke_{n+1} =
- 		M_2 \, B_{n+1} +
- 		M_3 \, E_{n+1} \\
- 		- M_4 \, ONES_{E} \frac{VS_{n+1}}{R_s A_{S}} + M4 \, ONES_E \frac{p_{in}^T \, E_{n+1}}{W R_S A_{S}}\\
- 		- M_5 \, ONES_{E} \frac{p_{out}^T \, E_{n+1}}{W R_L A}
+ 		C_{BE} \, B_{n+1} +
+ 		M_\sigma \, E_{n+1} \\
+ 		- LF_S \, ONES_{E} \frac{VS_{n+1}}{R_s A_{S}} + M4 \, ONES_E \frac{p_{in}^T \, E_{n+1}}{W R_S A_{S}}\\
+ 		- LF_L \, ONES_{E} \frac{p_{out}^T \, E_{n+1}}{W R_L A}
  		+ Boundary
  	\end{aligned}
  \end{equation}\\
@@ -597,8 +599,78 @@ Each 2ps time step takes about 6s of real time. adding processor over 7 do no he
 
 
 DL260811: I revert to the first working parallel version.
+\newpage
+\section{Staggered Time stepping}
 
+DL260812: A serial version works with a current source and a shorted load. A parallel version work the same too. But both are too slow to scale. I will work on a version where the time stepping is staggered, E and B are stepped one by one and offset by $\frac{1}{2}$ sample.\\
 
+Starting with these two equations which were computed previously...
+
+\begin{equation}
+		M_B \, \frac{\partial B}{\partial t} = C_{EB} \, E
+\end{equation}
+
+\begin{equation}
+	\begin{aligned}
+			M_E \, \frac{\partial E}{\partial t} = C_{BE} \, B + M_\sigma \, E 
+			- LF_S \, J_{S} -  LF_L \, J_L
+	\end{aligned}
+\end{equation}\\
+
+Note that for now the trace is driven by a current source and the load is a short, no need to insert the coupling with source and load resistor.\\
+
+\begin{equation}
+	B^{n+\frac{1}{2}} = B^{n-\frac{1}{2}}  + \Delta t \, M_B^{-1} \, C_{EB} \, E^n
+\end{equation}
+
+\begin{equation}
+	\begin{aligned}
+		E^{n+1} = E^{n} + \Delta t \, M_E^{-1} \, C_{BE} \, B^{n+\frac{1}{2}} + \Delta t \, M_E^{-1} \, M_\sigma \, E^n \\
+		- \Delta t \, M_E^{-1} \, LF_S \, J^{n+\frac{1}{2}} _{S} - \Delta t \, M_E^{-1} \, LF_L \, J^{n+\frac{1}{2}} _L
+	\end{aligned}
+\end{equation}\\
+
+$M_B^{-1}$ and $M_E^{-1}$ cannot be done, to make use of solver we shall rewrite the equations in this form....\\
+
+\begin{equation}
+	M_B \, B^{n+\frac{1}{2}} = M_B \, B^{n-\frac{1}{2}}  + \Delta t \, C_{EB} \, E^{n}
+\end{equation}
+
+\begin{equation}
+	\begin{aligned}
+		M_E \, E^{n+1} = M_E \, E^{n} + \Delta t \, C_{BE} \, B^{n+\frac{1}{2}} + \Delta t \, M_\sigma \, E^n \\
+		- \Delta t \, LF_S \, J^{n+\frac{1}{2}} _{S} -  \Delta t \, LF_L \, J^{n+\frac{1}{2}} _L - \Delta t \, M_{ABC} \, E^n
+	\end{aligned}
+\end{equation}\\
+
+The Silver–Müller boundary condition has been added $M_{ABC}$ to limit reflection from boundary.\\
+
+As recommended by chatGPT $M_\sigma$ and $M_{ABC}$ are better to be treated as implicit rather than explicit. The reason is that to get stability in the explicit case the time step need to be very small.\\ 
+
+\begin{equation}
+	\begin{aligned}
+		(M_E - \frac{\Delta t}{2} \, M_\sigma +  \frac{\Delta t}{2} \, M_{ABC}) \, E^{n+1} = \\
+		(M_E + \frac{\Delta t}{2} \, M_\sigma - \frac{\Delta t}{2} \, M_{ABC}) E^{n} +\\
+		 \Delta t \, C_{BE} \, B^{n+\frac{1}{2}}  \\
+		- \Delta t \, LF_S \, J^{n+\frac{1}{2}} _{S} -  \Delta t \, LF_L \, J^{n+\frac{1}{2}} _L
+	\end{aligned}
+\end{equation}\\
+
+While debugging and accelerating convergence; I change to Backward Euler for the E-field equation.
+
+\begin{equation}
+	\begin{aligned}
+		(M_E - \Delta t \, M_\sigma +  \Delta t \, M_{ABC}) \, E^{n+1} = \\
+		M_E \, E^{n} +\\
+		\Delta t \, C_{BE} \, B^{n+\frac{1}{2}}  \\
+		- \Delta t \, LF_S \, J^{n+\frac{1}{2}} _{S} -  \Delta t \, LF_L \, J^{n+\frac{1}{2}} _L
+	\end{aligned}
+\end{equation}\\
+
+\newpage
+The next figure has been generated with the staggered parallel version, "mpirun -np 8 ./pcbtltsimp -dt 0.0002e-9".\\
+
+\includegraphics[width=0.95\textwidth]{figures/vinvout-8.png}\\
 
 
 ==
