@@ -143,9 +143,44 @@ public:
    }
 
    real_t GetWidth() const { return width; }
+
+   ParLinearForm* GetParLinearForm() { return &lf; }
 };
 
+class EFieldLHSOperator : public Operator
+{
+private:
+   MPI_Comm comm;
+   const HypreParMatrix &A0;
+   const Vector &LFL;
+   real_t loadFactor;
 
+public:
+   EFieldLHSOperator(MPI_Comm comm_,
+                     const HypreParMatrix &A0_,
+                     const Vector &LFL_,
+                     real_t dt,
+                     real_t resistance,
+                     real_t area)
+      : Operator(A0_.Height()),
+        comm(comm_),
+        A0(A0_),
+        LFL(LFL_),
+        loadFactor(dt /
+                   (epsilon_ * resistance * area * area))
+   {
+   }
+
+   void Mult(const Vector &x, Vector &y) const override
+   {
+      A0.Mult(x, y);
+
+      const real_t loadVoltageIntegral =
+         InnerProduct(comm, LFL, x);
+
+      y.Add(loadFactor * loadVoltageIntegral, LFL);
+   }
+};
 
 class EstepOperator
 {
@@ -156,12 +191,17 @@ class EstepOperator
    ParFiniteElementSpace &BFE, &EFE;
    real_t dt;
    std::unique_ptr<HypreParMatrix> ME, CBE, Msigma, MABC;
-   HypreParVector *LFS;
+std::unique_ptr<HypreParVector> LFS;
+std::unique_ptr<HypreParVector> LFL;
    real_t sourcePortArea;
    Mesh *mesh;
-         std::unique_ptr<HypreParMatrix> lhs;
+         std::unique_ptr<HypreParMatrix> lhsHPM;
+         std::unique_ptr<ParGridFunction> EGF;
+         std::unique_ptr<ComputeVoltageP> voltageOutput;
+         std::unique_ptr<EFieldLHSOperator> lhsOp;
+         std::unique_ptr<HypreParVector> pout;
          real_t scaleE;
-CGSolver *solver;
+GMRESSolver *solver;
 HypreSmoother *prec;
 public:
    EstepOperator(MPI_Comm comm_, ParFiniteElementSpace &BFE_, ParFiniteElementSpace &EFE_, Vector &B_, Vector &E_, real_t dt_) :
@@ -203,19 +243,13 @@ public:
          Vector minusSigma(mesh->attributes.Max());
          minusSigma = 0.0;
 
-         Array<int> &attrsTrace =
-            mesh->attribute_sets.GetAttributeSet("trace");
-         Array<int> &attrsGround =
-            mesh->attribute_sets.GetAttributeSet("ground");
-         Array<int> &attrsSource =
-            mesh->attribute_sets.GetAttributeSet("source_port");
-         Array<int> &attrsLoad =
-            mesh->attribute_sets.GetAttributeSet("load_port");
-         Array<int> &attrsDielectric =
-            mesh->attribute_sets.GetAttributeSet("dielectric");
-         MFEM_VERIFY(attrsDielectric.Size() == 1,
-                  "dielectric attribute set must have one attribute.");   
-
+         Array<int> &attrsTrace = mesh->attribute_sets.GetAttributeSet("trace");
+         Array<int> &attrsGround = mesh->attribute_sets.GetAttributeSet("ground");
+         Array<int> &attrsSource = mesh->attribute_sets.GetAttributeSet("source_port");
+         Array<int> &attrsLoad = mesh->attribute_sets.GetAttributeSet("load_port");
+         Array<int> &attrsDielectric = mesh->attribute_sets.GetAttributeSet("dielectric");
+         
+         MFEM_VERIFY(attrsDielectric.Size() == 1, "dielectric attribute set must have one attribute.");   
          MFEM_VERIFY(attrsTrace.Size() == 1 && attrsGround.Size() == 1 &&
                   attrsSource.Size() == 1 && attrsLoad.Size() == 1,
                   "trace, ground and port sets must each have one attribute.");
@@ -223,7 +257,7 @@ public:
          minusSigma[attrsTrace[0] - 1] = -sigma_;
          minusSigma[attrsGround[0] - 1] = -sigma_;
          minusSigma[attrsSource[0] - 1] = 0.0;
-         minusSigma[attrsLoad[0] - 1] = -sigma_;
+         minusSigma[attrsLoad[0] - 1] = 0.0;
          minusSigma[attrsDielectric[0] - 1] = 0.0;
          PWConstCoefficient pwMinusSigma(minusSigma);
 
@@ -274,8 +308,38 @@ public:
          ParLinearForm lf(&EFE);
          lf.AddDomainIntegrator(new VectorFEDomainLFIntegrator(jSrcCoeff));
          lf.Assemble();
-         LFS = lf.ParallelAssemble();
+         LFS.reset(lf.ParallelAssemble());
       }
+
+
+      // Parallel true-DOF load vector.
+      {
+         Vector zero3(3); zero3 = 0.0;
+         Vector zdir(3); zdir = 0.0; zdir(2) = 1.0;
+         VectorConstantCoefficient zeroCoeff(zero3);
+         VectorConstantCoefficient zCoeff(zdir);
+         PWVectorCoefficient jLoadCoeff(3);
+
+         Array<int> &attrsSource =
+            mesh->attribute_sets.GetAttributeSet("load_port");
+            
+         for (int attr = 1; attr <= mesh->attributes.Max(); attr++)
+         {
+            jLoadCoeff.UpdateCoefficient(attr, zeroCoeff);
+         }
+         for (int i = 0; i < attrsSource.Size(); i++)
+         {
+            jLoadCoeff.UpdateCoefficient(attrsSource[i], zCoeff);
+         }
+
+         ParLinearForm lf(&EFE);
+         lf.AddDomainIntegrator(new VectorFEDomainLFIntegrator(jLoadCoeff));
+         lf.Assemble();
+         //MyPrintFile(&lf, printMatrix, "out/LFL.txt");
+         LFL.reset(lf.ParallelAssemble());
+      }
+
+      
 
       // Assemble the complete electric left-hand matrix in one form. Parallel
       // matrices assembled by separate forms can have different off-diagonal
@@ -293,7 +357,7 @@ public:
          lhsDomain[attrsDielectric[0] - 1] = 4.0 * epsilon_;
          lhsDomain[attrsTrace[0] - 1] += dt * sigma_;
          lhsDomain[attrsGround[0] - 1] += dt * sigma_;
-         lhsDomain[attrsLoad[0] - 1] += dt * sigma_;
+         lhsDomain[attrsLoad[0] - 1] += 0.0; //dt * sigma_;
          lhsDomain /= epsilon_;
 
          PWConstCoefficient lhsDomainCoeff(lhsDomain);
@@ -309,23 +373,42 @@ public:
             new VectorFEMassIntegrator(lhsBoundaryCoeff), abcMarker);
          form.Assemble();
          form.Finalize();
-         lhs.reset(form.ParallelAssemble());
+         lhsHPM.reset(form.ParallelAssemble());
+
       }
+      //
+      // prepare the LHS Operator.
+      //
+      real_t loadPortArea = ComputeAreaP(*EFE.GetParMesh(), "load_port_top");
+      EGF = std::make_unique<ParGridFunction>(&EFE);
+      EGF->SetFromTrueDofs(E);
+      voltageOutput = std::make_unique<ComputeVoltageP>(*EGF, "plane_vout");
+      real_t width = voltageOutput->GetWidth();
+      
+ParLinearForm *poutLocal = voltageOutput->GetParLinearForm();
+pout.reset(poutLocal->ParallelAssemble());
+
+lhsOp = std::make_unique<EFieldLHSOperator>(
+    comm, *lhsHPM, *LFL, dt, Rl, loadPortArea);
 
       scaleE = 1.0 / epsilon_;
 
       rhs = new Vector(E.Size());
 
 
-      prec = new HypreSmoother(*lhs, HypreSmoother::Jacobi);
+      //prec = new HypreSmoother(*lhsHPM, HypreSmoother::Jacobi);
+      prec = new HypreSmoother(
+    *lhsHPM,
+    HypreSmoother::l1GS,
+    1); // relaxation sweeps
 
-      solver = new CGSolver(comm);
-      solver->SetOperator(*lhs);
+      solver = new GMRESSolver(comm);
+      solver->SetOperator(*lhsOp);
       solver->SetPreconditioner(*prec);
-
-      solver->SetRelTol(0);
-      solver->SetAbsTol(1e-7);
-      solver->SetMaxIter(1000);
+   solver->SetKDim(30);
+      solver->SetRelTol(1e-8);
+      solver->SetAbsTol(1e-12);
+      solver->SetMaxIter(2000);
       solver->SetPrintLevel(-1);
       solver->iterative_mode = true;
    }
@@ -351,7 +434,9 @@ public:
       (*rhs) *= scaleE;
    
       solver->Mult(*rhs, E);
+     // EGF->SetFromTrueDofs(E);
       if (myid == 0)
+if(true)
 {
    cout << "EstepOperator: "
         << "iterations = " << solver->GetNumIterations()
@@ -407,13 +492,16 @@ public:
 
       rhs = new Vector(MB->Height());
 
-      prec = new HypreSmoother(*MB, HypreSmoother::Jacobi);
-
+      //prec = new HypreSmoother(*MB, HypreSmoother::Jacobi);
+prec = new HypreSmoother(
+    *MB,
+    HypreSmoother::l1GS,
+    1);
       solver = new CGSolver(comm);
       solver->SetOperator(*MB);
       solver->SetPreconditioner(*prec);
-      solver->SetRelTol(0);
-      solver->SetAbsTol(1.0e-9);
+      solver->SetRelTol(1e-8);
+      solver->SetAbsTol(1.0e-12);
       solver->SetMaxIter(1000);
       solver->SetPrintLevel(-1);
       solver->iterative_mode = true;
@@ -425,6 +513,7 @@ public:
       CEB->AddMult(E,*rhs, dt);
       solver->Mult(*rhs, B);
       if (myid == 0)
+if(true) 
 {
    cout << "BstepOperator: "
         << "iterations = " << solver->GetNumIterations()
@@ -552,7 +641,8 @@ if (myid == 0)
       char filename[100];
       std::strftime(filename,
               sizeof(filename),
-              "output_%Y%m%d_%H%M%S.txt",
+          //    "output_%Y%m%d_%H%M%S.txt",
+              "output.txt",
               lt);
 
    std::ofstream file(filename);
@@ -588,25 +678,27 @@ if (myid == 0)
       BGF.SetFromTrueDofs(bVector);
       EGF.SetFromTrueDofs(eVector);
 
-      vin = voltageInput.GetVoltage();
-      vout = voltageOutput.GetVoltage();
-      const real_t bmax = GlobalMax(BGF, comm);
-      const real_t emax = GlobalMax(EGF, comm);
-
-      if (myid == 0 && (time >= saveInterval * saveCount))
+    
+      if (time >= saveInterval * saveCount)
       {
+
          saveCount++;
+         vin = voltageInput.GetVoltage();
+         vout = voltageOutput.GetVoltage();
+         const real_t bmax = GlobalMax(BGF, comm);
+         const real_t emax = GlobalMax(EGF, comm);
 
-
+         if (myid == 0)
+         {         
          cout << time << " time\n"
               << vin << " voltageInput\n"
               << vout << " voltageOutput\n"
               << bmax << " BGF Max\n"
               << emax << " EGF Max\n"
               << timer.RealTime() << " RealTime()\n\n";
-
             
          file << time << ", " << vin << ", " << vout << ", " << timer.RealTime() << endl;
+         }
       }
 
 
@@ -620,6 +712,7 @@ if (myid == 0)
          plotCount++;
       }
       if (time >= endTime) { break; }
+   
    }
 
    return 0;

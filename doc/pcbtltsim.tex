@@ -681,7 +681,25 @@ Step tau = 400ps.\\
 
 
 
-DL260818: I think now I should add the 50 ohm load and the the voltage source with source resistance.
+DL260818: I think now I should add the 50 ohm load and the the voltage source with source resistance. BUT BEFORE INVESTIGATE THE 0.0006V AT THE LOAD.\\
+
+I move plane\_vout in the middle of the load\_port and now the ouput voltage is much lower at 20uV, the DC resistance is 27uohm, so that the value make sense now.\\
+
+Now start adding the 50 ohm load, Rs. I should add this term $+ LF_L \, \frac{p_{out}^T \, E}{W R_L A}$ to the e-field equation.\\
+
+load\_port sigma shall be zero; since the current will be forced.\\
+
+\newpage
+
+DL260820: load works fine now after this improvement: The voltage measurement is done through the load port itself within the 3D block, so that the same functional is used for current injection and voltage measurement.
+
+The next figure shows the signal propagating and not being reflected since the 50 ohm load is effective.\\
+
+\includegraphics[width=0.95\textwidth]{figures/vinvout-10.png}\\
+
+
+
+
 
 
 

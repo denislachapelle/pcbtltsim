@@ -121,7 +121,7 @@ trace = add_centered_box(0.0, 0.0, trace_z0, trace_length, trace_width, copper_t
 source_port = add_centered_box(-trace_length/2 + port_thickness/2, 0.0, dielectric_z0, port_thickness, trace_width, dielectric_thickness)
 load_port = add_centered_box(trace_length/2 - port_thickness/2, 0.0, dielectric_z0, port_thickness, trace_width, dielectric_thickness)
 plane_vin = add_plane(-trace_length/2+port_gap, trace_width, 2*copper_thickness + dielectric_thickness)
-plane_vout = add_plane(trace_length/2-port_gap, trace_width, 2*copper_thickness + dielectric_thickness)
+plane_vout = add_plane(trace_length/2-port_gap/2, trace_width, 2*copper_thickness + dielectric_thickness)
 
 # Fragment all boxes to make conforming interfaces between regions.
 objects = [(3, air)]
