@@ -1,0 +1,314 @@
+\documentclass[11pt,letterpaper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{graphicx}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xcolor}
+\usepackage{listings}
+
+\title{Parallel Transient Simulation of a PCB Transmission Line with MFEM}
+\author{Denis Lachapelle}
+\date{August 2026}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.6em}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  frame=single,
+  breaklines=true,
+  columns=fullflexible
+}
+
+\begin{document}
+
+\maketitle
+\tableofcontents
+
+\section{Purpose and status}
+
+The program \texttt{pcbtltsimp} simulates the transient electromagnetic
+response of a three-dimensional PCB trace over a ground plane. It uses MFEM,
+MPI, and hypre. The electric and magnetic fields are advanced with a staggered
+scheme, while conductor losses, the absorbing boundary, and lumped port
+resistances are treated implicitly.
+
+This is research software rather than a validated replacement for a commercial
+field solver. Results must be checked for spatial and temporal convergence,
+energy behavior, port consistency, and agreement with analytical transmission
+line predictions.
+
+\section{Continuous model}
+
+For isotropic materials,
+\begin{align}
+  D &= \epsilon E, & B &= \mu H, & J_c &= \sigma E.
+\end{align}
+The first-order Maxwell system used by the program is
+\begin{align}
+  \frac{\partial B}{\partial t} &= -\nabla\times E,
+  \label{eq:faraday}\\
+  \epsilon\frac{\partial E}{\partial t}
+    &= \nabla\times\left(\mu^{-1}B\right)
+       -\sigma E-J_s-J_l.
+  \label{eq:ampere}
+\end{align}
+Here $J_s$ and $J_l$ are finite-volume source and load current densities.
+The relative permittivity is four in the dielectric and one elsewhere.
+Copper conductivity is applied in the trace and ground regions. Conductivity
+is set to zero in the source and load volumes because their currents are
+controlled by the lumped port models.
+
+\subsection{Absorbing boundary}
+
+A first-order Silver--M\"uller condition is applied on
+\texttt{air\_boundary}. Its admittance is
+\begin{equation}
+  Y_0=\sqrt{\frac{\epsilon_0}{\mu_0}}.
+\end{equation}
+The corresponding boundary mass term is treated implicitly in the electric
+update.
+
+\section{Finite-element discretization}
+
+The electric field is represented in a N\'ed\'elec $H(\mathrm{curl})$ space,
+and the magnetic field is represented in a Raviart--Thomas
+$H(\mathrm{div})$ space. Let $e$ and $b$ denote their true-degree-of-freedom
+vectors. The semidiscrete equations are
+\begin{align}
+  M_B\dot b &= C_{EB}e,
+  \label{eq:semi-b}\\
+  M_E\dot e &= C_{BE}b+M_\sigma e-J_s-J_l-M_{ABC}e.
+  \label{eq:semi-e}
+\end{align}
+The matrices are:
+\begin{description}
+  \item[$M_B$] magnetic mass matrix;
+  \item[$M_E$] electric mass matrix containing the material permittivity;
+  \item[$C_{EB}$] strong-curl coupling from the electric to magnetic space;
+  \item[$C_{BE}$] weak-curl coupling from the magnetic to electric space;
+  \item[$M_\sigma$] conductivity matrix, assembled in the code with
+    coefficient $-\sigma$;
+  \item[$M_{ABC}$] Silver--M\"uller boundary mass matrix.
+\end{description}
+
+The stored magnetic variable is scaled by the constant
+\begin{equation}
+  s_B=\frac{\sqrt{\mu_0(4\epsilon_0)}}{75}.
+\end{equation}
+The same scaling is included consistently in $M_B$ and $C_{BE}$.
+
+\section{Finite-volume lumped ports}
+
+The source and load occupy the volumes $\Omega_s$ and $\Omega_l$. For a port
+with cross-sectional area $A$, define a uniform unit-current distribution
+\begin{equation}
+  w(x)=\frac{\hat z}{A}
+\end{equation}
+inside that port and zero elsewhere. Its discrete vector is
+\begin{equation}
+  u_i=\int_{\Omega_{port}}w\cdot\phi_i\,d\Omega
+     =\frac{1}{A}L_i,
+\end{equation}
+where $L$ is assembled with \texttt{VectorFEDomainLFIntegrator}. The scalar
+\begin{equation}
+  u^T e=\frac{1}{A}\int_{\Omega_{port}}E_z\,d\Omega
+\end{equation}
+is the cross-sectionally averaged voltage drop through the finite port volume.
+
+\subsection{Resistive load}
+
+For load resistance $R_l$, the discrete load contribution is
+\begin{equation}
+  \frac{1}{R_l}u_lu_l^Te.
+\end{equation}
+It is positive semidefinite because
+\begin{equation}
+  e^T\left(\frac{1}{R_l}u_lu_l^T\right)e
+  =\frac{(u_l^Te)^2}{R_l}\geq0.
+\end{equation}
+Consequently, the discrete load cannot generate electromagnetic energy.
+
+\subsection{Thevenin source}
+
+The source is a prescribed voltage $V_s(t)$ in series with $R_s$:
+\begin{equation}
+  V_s(t)=1-\exp\left(-\frac{t}{\tau}\right),
+  \qquad \tau=200\ \mathrm{ps}.
+\end{equation}
+The field-dependent source-resistance contribution is
+\begin{equation}
+  \frac{1}{R_s}u_su_s^Te,
+\end{equation}
+and belongs on the left-hand side of the linear system. The prescribed source
+contribution is
+\begin{equation}
+  -\frac{V_s(t)}{R_s}u_s,
+\end{equation}
+and belongs on the right-hand side. Keeping the prescribed voltage outside the
+operator is essential: a Krylov operator must be linear and satisfy $A(0)=0$.
+
+\section{Staggered time integration}
+
+The magnetic field is advanced first using the old electric field:
+\begin{equation}
+  M_Bb^{n+1}=M_Bb^n+\Delta t\,C_{EB}e^n.
+  \label{eq:b-step}
+\end{equation}
+The electric field is then advanced using the new magnetic field. With
+$u_s=L_s/A_s$ and $u_l=L_l/A_l$, the unscaled equation is
+\begin{align}
+  \bigg(&M_E-\Delta t\,M_\sigma+\Delta t\,M_{ABC}
+       +\frac{\Delta t}{R_s}u_su_s^T
+       +\frac{\Delta t}{R_l}u_lu_l^T\bigg)e^{n+1}
+  \nonumber\\
+  &=M_Ee^n+\Delta t\,C_{BE}b^{n+1}
+    -\frac{\Delta t\,V_s(t_{n+1/2})}{R_s}u_s.
+  \label{eq:e-step}
+\end{align}
+Conductor loss, absorbing-boundary loss, source resistance, and load resistance
+are therefore implicit. The curl coupling remains staggered and imposes a
+conditional stability limit on $\Delta t$.
+
+\subsection{Electric-equation scaling}
+
+The complete electric equation is divided by the reference permittivity:
+\begin{equation}
+  s_E=\frac{1}{\epsilon_0}.
+\end{equation}
+The code calls this constant \texttt{EScaling}. It is applied to the electric
+right-hand side and is included explicitly in the absorbing-boundary and port
+factors. For example,
+\begin{equation}
+  \text{loadFactor}
+  =\frac{s_E\Delta t}{R_lA_l^2}.
+\end{equation}
+This uniform scaling changes neither the exact solution nor the condition
+number. The scaled absorbing-boundary coefficient can also be written as
+\begin{equation}
+  s_E\Delta t\sqrt{\frac{\epsilon_0}{\mu_0}}
+  =\frac{\Delta t}{\sqrt{\mu_0\epsilon_0}}=c_0\Delta t.
+\end{equation}
+
+\section{Voltage measurement}
+
+Input and output voltages are measured on the named Y--Z planes
+\texttt{plane\_vin} and \texttt{plane\_vout}. MFEM's
+\texttt{VectorFEBoundaryTangentLFIntegrator} assembles
+\begin{equation}
+  p^Te=\int_{\Gamma}(n\times\hat y)\cdot E\,dS.
+\end{equation}
+On an X-normal plane, $n\times\hat y$ is in the positive or negative Z
+direction. Dividing by the Y width $W$ gives the surface-averaged voltage:
+\begin{equation}
+  V=-\frac{p^Te}{W}.
+\end{equation}
+The evaluation contains an MPI reduction and must be called collectively by
+all ranks.
+
+\section{Parallel implementation and solvers}
+
+The time-dependent state is stored on distributed true degrees of freedom.
+MFEM \texttt{ParGridFunction} objects are updated when measurements or
+visualization are required. Parallel forms are assembled into hypre ParCSR
+matrices and vectors.
+
+Both field systems are solved with conjugate gradients and a hypre Jacobi
+preconditioner. The current settings are:
+\begin{center}
+\begin{tabular}{lccc}
+  \hline
+  System & Relative tolerance & Absolute tolerance & Maximum iterations\\
+  \hline
+  Electric & $10^{-5}$ & $10^{-12}$ & 2000\\
+  Magnetic & $10^{-5}$ & $10^{-12}$ & 1000\\
+  \hline
+\end{tabular}
+\end{center}
+The previous field is used as the initial guess. The source and load rank-one
+terms are symmetric positive semidefinite, so they preserve the symmetry
+required by conjugate gradients.
+
+All collective measurements, including voltage and global maxima, must be
+executed by every MPI rank in the same order. Only printing and file writing
+should be restricted to rank zero.
+
+\section{Geometry and expected impedance}
+
+The default mesh is generated by \texttt{trace-2.py}. Its principal dimensions
+are:
+\begin{center}
+\begin{tabular}{lr}
+  \hline
+  Parameter & Value\\
+  \hline
+  Dielectric length & $120\ \mathrm{mm}$\\
+  Dielectric width & $10\ \mathrm{mm}$\\
+  Dielectric thickness & $1.6\ \mathrm{mm}$\\
+  Relative permittivity & 4\\
+  Trace width & $1.0\ \mathrm{mm}$\\
+  Modeled copper thickness & $0.5\ \mathrm{mm}$\\
+  \hline
+\end{tabular}
+\end{center}
+A finite-thickness microstrip approximation gives a nominal characteristic
+impedance of approximately $75$--$80\ \Omega$. A zero-thickness approximation
+is approximately $91\ \Omega$. The modeled $0.5\ \mathrm{mm}$ copper is much
+thicker than common $35\ \mu\mathrm{m}$ PCB copper and materially lowers the
+impedance.
+
+The mesh must contain the volume sets
+\begin{center}
+\texttt{air}, \texttt{dielectric}, \texttt{trace}, \texttt{ground},
+\texttt{source\_port}, and \texttt{load\_port},
+\end{center}
+and the boundary sets
+\begin{center}
+\texttt{air\_boundary}, \texttt{source\_port\_top},
+\texttt{load\_port\_top}, \texttt{plane\_vin}, and
+\texttt{plane\_vout}.
+\end{center}
+
+\section{Building and running}
+
+Build the parallel executable with
+\begin{lstlisting}[language=bash]
+make pcbtltsimp
+\end{lstlisting}
+A representative run is
+\begin{lstlisting}[language=bash]
+mpirun -np 2 ./pcbtltsimp -dt 1e-13 -et 3e-9 -vis 0
+\end{lstlisting}
+The default source resistance is $50\ \Omega$, and the current default load is
+$25\ \Omega$. The source amplitude is $1\ \mathrm{V}$. Although the compiled
+default timestep is $10^{-12}\ \mathrm{s}$, the smaller value
+$10^{-13}\ \mathrm{s}$ is recommended until a timestep-convergence study
+supports a larger value.
+
+Rank zero writes \texttt{output.txt}. Each row contains
+\begin{center}
+\texttt{time, input voltage, output voltage, step wall time}.
+\end{center}
+Values are saved approximately every $0.01\ \mathrm{ns}$.
+
+\section{Validation requirements}
+
+The following checks are required before treating the results as quantitative:
+\begin{enumerate}
+  \item Repeat the simulation with smaller timesteps and verify waveform
+    convergence.
+  \item Refine the mesh, especially near conductor edges and through the copper
+    and dielectric thicknesses.
+  \item Check that source power equals stored-energy growth plus conductor,
+    load, and absorbing-boundary losses.
+  \item Compare propagation delay and characteristic impedance against a
+    quasi-static microstrip calculation.
+  \item Compare measured reflections with
+    $\Gamma=(R-Z_0)/(R+Z_0)$.
+  \item Verify that results are independent of MPI process count within solver
+    tolerances.
+\end{enumerate}
+
+\end{document}

@@ -1,5 +1,6 @@
 \documentclass[12pt, letterpaper]{article}
 \usepackage{graphicx} % Required for inserting images
+\usepackage{float}
 \usepackage{amsmath}
 \usepackage{mdframed}
 \usepackage{amssymb}
@@ -697,6 +698,66 @@ The next figure shows the signal propagating and not being reflected since the 5
 
 \includegraphics[width=0.95\textwidth]{figures/vinvout-10.png}\\
 
+$LF_L \, \frac{p_{out}^T \, E}{W R_L A}$
+
+integrate E all over load\_port with vector coefficient in z direction and then divide by load\_port area give the voltage. Then divide by Rl to get the load current.
+
+The term for the load current density is $LF_L \, J$.\\
+
+$J$ is $\frac{V}{R_L \, A}$.\\
+
+$V$ can be computed by integrating the load\_port domain with unitary coefficient in the z direction, so its the same operator as $LF_L$ used to create the uniform current density. It is like a line integrals mean aver the load\_port area.\\
+
+$V = \frac{LF_L \, E}{A}$\\
+
+So the $J_L$ term is \\
+
+$\frac{LF_L \, LF_L \, E }{R_L \, A \, A}$\\
+
+What it will be for the source?\\
+
+$J = \frac{V_S - \frac{LF_S \, E}{A}}{R_S \, A}$ and the term is $J_S \, LF_S$.\\
+
+Split in two:\\
+
+$J = \frac{V_S}{R_S \, A} - \frac{LF_S \, E}{R_S \, A^2}$ and the term is $J_S \, LF_S$.\\
+
+The term $J = \frac{V_S}{R_S \, A}$ shall be handle on the rhs since solver expect $Ax=b$ structure, not $A (a + x) = b$ which is non linear, a is constant.\\
+
+The term $- \frac{LF_S \, E}{R_S \, A^2}$ shall be handle on the lhs.\\
+
+\newpage
+The following figure shows the result for a 1V step 200ps, Rs = 50 and RL = 25; it look like what is expected.
+
+\includegraphics[width=0.95\textwidth]{figures/vinvout-11.png}\\
+
+\begin{figure}[H]
+	\includegraphics[width=0.8\textwidth]{figures/vinvout-12.png}
+	\caption{Voltage at the input and output port, l-20cm instead of 12cm.}
+\end{figure}
+
+it look like the line impedance is 50/3 ohm.\\
+
+If copper thickness is 35um the dt has to be reduce
+
+
+\begin{figure}[H]
+	\includegraphics[width=0.8\textwidth]{figures/vinvout-13.png}
+	\caption{Voltage at the input and output port. One error corrected in the code. Now the behavior fits what is expected for a source of 50ohm and a load of 25ohm.}
+\end{figure}
+
+\begin{figure}[H]
+	\includegraphics[width=0.8\textwidth]{figures/vinvout-14.png}
+	\caption{Voltage at the input and output port. Source of 50ohm and a load of 5000ohm. PCB thickness 35um.}
+\end{figure}
+
+first plateau is 0.56V\\
+
+DL260829: I add refinement based on distance to trace. but execution time becomes too long. Need to accelerate the computation. I reduce the size of the air box but still too long even with np=10.\\
+
+DL260821: next step will be:\\
+- to add the many sources and their parameters.\\
+- benchmark to learn if the results are valid.\\
 
 
 

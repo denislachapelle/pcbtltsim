@@ -8,6 +8,12 @@
 import gmsh
 import sys
 
+def set_volume_mesh_size(volume_tags, size):
+    f = gmsh.model.mesh.field.add("Constant")
+    gmsh.model.mesh.field.setNumbers(f, "VolumesList", volume_tags)
+    gmsh.model.mesh.field.setNumber(f, "VIn", size)
+    return f
+
 def add_plane(x, width, height):
     """Create a plane surface between the given bounding box coordinates."""
     p1 = gmsh.model.occ.addPoint(x, -width/2, 0)
@@ -66,11 +72,6 @@ def unique_tags(tag_lists):
     return sorted({tag for tags in tag_lists for tag in tags})
 
 
-def set_volume_mesh_size(volume_tags, size):
-    for volume in volume_tags:
-        points = gmsh.model.getBoundary([(3, volume)], False, False, True)
-        gmsh.model.mesh.setSize(points, size)
-
 def set_surface_mesh_size(surface_tags, size):
     for surface in surface_tags:
         points = gmsh.model.getBoundary([(2, surface)], False, False, True)
@@ -81,19 +82,19 @@ gmsh.initialize()
 gmsh.model.add("single_trace_pcb_3d")
 
 # Geometry dimensions in meters.
-dielectric_width = 1.0e-2
+dielectric_width = 7.0e-3
 dielectric_length = 12.0e-2
 dielectric_thickness = 1.6e-3
 trace_width = 1.0e-3
 port_thickness = trace_width
 trace_length = dielectric_length + 2 *port_thickness
-copper_thickness = 0.5e-3 #35.0e-6
+copper_thickness = 0.5e-3
 
 
 
-air_margin_top = 2e-2  #0.5e-2
-air_margin_bottom = 2e-2 #0.5e-2
-air_margin_side = 2e-2 #0.5e-2
+air_margin_top = 0.5e-2
+air_margin_bottom = 0.5e-2
+air_margin_side = 0.15e-2
 
 port_gap = 1e-3
 
@@ -267,6 +268,17 @@ print("air_xplus:", air_xplus)
 if "-nopopup" not in sys.argv:
     gmsh.fltk.run()
 
+# #
+# # set maximum mesh size objective.
+# #
+# fields = []
+# fields.append(set_volume_mesh_size(trace_volumes, 70e-6))
+# #fields.append(set_volume_mesh_size(dielectric_volumes,   1e-3))
+# #fields.append(set_volume_mesh_size(air_volumes,   2.0e-3))
+# #fields.append(set_volume_mesh_size(ground_volumes,   140e-6))
+# fmin = gmsh.model.mesh.field.add("Min")
+# gmsh.model.mesh.field.setNumbers(fmin, "FieldsList", fields)
+# gmsh.model.mesh.field.setAsBackgroundMesh(fmin)
 
 gmsh.option.setNumber("Mesh.Algorithm3D", 1)
 gmsh.model.mesh.generate(3)
