@@ -755,6 +755,20 @@ first plateau is 0.56V\\
 
 DL260829: I add refinement based on distance to trace. but execution time becomes too long. Need to accelerate the computation. I reduce the size of the air box but still too long even with np=10.\\
 
+\newpage
+
+With this command the staggered version takes about 2s by 10ps, "mpirun -np 1 ./pcbtltsimp   -dt 1e-13 -et 3e-9   -rd 0 -o 2 -si 0.01e-9 -rtol 1e-2". From here I will return to the block method since I believe (and chatGPT) it will be faster. Notice rtol at 1e-2 and the nice result obtain in the next figure.\\
+
+\begin{figure}[H]
+	\includegraphics[width=0.8\textwidth]{figures/vinvout-15.png}
+	\caption{Voltage at the input and output port. Notice rtol at 1e-2.}
+\end{figure}
+
+
+
+
+
+
 DL260821: next step will be:\\
 - to add the many sources and their parameters.\\
 - benchmark to learn if the results are valid.\\
