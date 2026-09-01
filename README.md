@@ -1,37 +1,42 @@
 # PCB Trace 3D Transient Simulation
 
-This repository contains experimental programs for simulating the transient
-electromagnetic response of a three-dimensional PCB trace with
-[MFEM](https://mfem.org/):
+This repository contains experimental finite-element programs for simulating
+the transient electromagnetic response of a three-dimensional PCB trace with
+[MFEM](https://mfem.org/). Three implementations are currently built:
 
-- `pcbtltsim`: serial implementation;
-- `pcbtltsimp`: parallel implementation using MPI and hypre.
+| Executable | Parallelism | Time integration | Purpose |
+|---|---|---|---|
+| `pcbtltsim_v1` | Serial | Fully coupled backward Euler | Legacy/reference implementation |
+| `pcbtltsimp_sim` | MPI + hypre | Fully coupled backward Euler | Main unconditionally stable parallel implementation |
+| `pcbtltsimp_st` | MPI + hypre | Sequential staggered update | Faster experimental implementation with a stability limit |
 
-The parallel program is the actively developed implementation described below.
+The `p` in `pcbtltsimp_sim` and `pcbtltsimp_st` denotes the parallel versions.
 
-## Status
+## Status and limitations
 
-This is research and development software. It is not yet a validated replacement
+This is research and development software, not yet a validated replacement
 for a commercial electromagnetic field solver. Results should be checked for
 mesh and timestep convergence, port-model correctness, conservation, and
 agreement with an analytical or reference solution.
 
-Important current limitations:
+Important limitations are:
 
-- The source and load are experimental finite-volume lumped-port models. They
-  use uniform current distributions in `source_port` and `load_port`; their
-  discrete resistance terms are collocated, passive rank-one operators.
-- Conductivity is zero in `source_port` and `load_port`. Their behavior is set
-  by `Rs` and `Rl`, rather than by copper conductivity.
-- The staggered time integrator is conditionally stable. A timestep of `1e-12 s`
-  is unstable on the supplied `trace-2.msh` mesh. Runs have been stable with
-  `1e-13 s`; timestep convergence should still be verified.
-- The magnetic grid function is scaled by `BScaling` and is therefore not
-  directly expressed in teslas.
+- The source and load are experimental finite-volume lumped-port models using
+  uniform current distributions in `source_port` and `load_port`.
+- Conductivity is zero in the port volumes. Their behavior is set by `Rs` and
+  `Rl`, rather than by copper conductivity.
+- `pcbtltsimp_st` is conditionally stable. Reducing the linear-solver tolerance
+  cannot repair a timestep that violates its stability limit.
+- The magnetic unknown is scaled by `BScaling` and is therefore not directly
+  expressed in teslas.
+- `pcbtltsim_v1` is retained for comparison and experimentation. Its waveform
+  selector is evaluated for diagnostic output, but its field solve currently
+  injects a separately hard-coded exponential source. Use `pcbtltsimp_sim` when
+  selectable source waveforms are required.
 
-## Formulation
+## Physical formulation
 
-The program solves the first-order Maxwell system
+The programs solve the first-order Maxwell system
 
 ```text
 partial(B)/partial(t) = -curl(E)
@@ -43,69 +48,150 @@ using:
 
 - Nedelec `H(curl)` elements for the electric field `E`;
 - Raviart-Thomas `H(div)` elements for the magnetic field `B`;
-- relative permittivity 4 in the `dielectric` region and 1 elsewhere;
+- relative permittivity 4 in `dielectric` and 1 elsewhere;
 - copper conductivity in `trace` and `ground`;
-- a first-order Silver-Muller absorbing term on `air_boundary`;
-- a Thevenin voltage source with series resistance `Rs` in `source_port`;
+- a first-order Silver-Muller condition on `air_boundary`;
+- a Thevenin source with series resistance `Rs` in `source_port`;
 - a resistive termination `Rl` in `load_port`.
 
-The prescribed source voltage is a rising exponential:
-
-```text
-Vs(t) = 1 - exp(-t / tau),    tau = 200 ps
-```
-
-The source and load vectors are volume integrals over their respective port
-regions. Dividing each vector by its port cross-sectional area gives a voltage
-functional and a unit-current distribution. The implicit resistance terms have
+The port resistance contributions are passive rank-one operators. If `L` is
+the port vector and `A` is the port cross-sectional area, a resistance term has
 the form
 
 ```text
-dt / (epsilon_ref R A^2) L (L^T E)
+1 / (R A^2) L (L^T E).
 ```
 
-and are positive semidefinite. The prescribed part of the Thevenin source is
-placed on the right-hand side; only the field-dependent source-resistance term
-is part of the linear operator.
+The independent source voltage is placed on the right-hand side, while the
+field-dependent source-resistance contribution is included in the operator.
 
-## Time integration and linear solvers
+## Program details
 
-`pcbtltsimp` uses a sequential staggered update. First, the magnetic field is
-advanced using the old electric field:
+### `pcbtltsimp_sim`: fully coupled parallel solver
+
+This program advances `[B,E]` together with backward Euler. At every timestep
+it solves a coupled block system with outer FGMRES and the matrix-free Schur
+preconditioner implemented in `schurprecp.cpp`.
+
+The default source is a 1 V exponential step:
 
 ```text
-MB B^(n+1) = MB B^n + dt CEB E^n
+Vs(t) = 1 - exp(-t / 200 ps).
 ```
 
-The electric field is then advanced using the new magnetic field:
+Three source functions can be selected:
+
+| `-fi` | Source | `-fp1` | `-fp2` |
+|---:|---|---|---|
+| `0` | Gaussian pulse | Width; default `50e-9 s` | Center time; default `100e-9 s` |
+| `1` | Exponential step (default) | Time constant; default `200e-12 s` | Unused |
+| `2` | Sine | Frequency; default `10e6 Hz` | Unused |
+
+The Gaussian pulse is multiplied by a parabolic taper and set to zero at
+`t >= 2*center_time`.
+
+Principal defaults:
+
+| Option | Default | Meaning |
+|---|---:|---|
+| `-m`, `--mesh` | `trace-2.msh` | Input mesh |
+| `-o`, `--order` | `2` | Finite-element order; must be at least 2 |
+| `-dt`, `--deltaT` | `0.01e-9` | Timestep in seconds |
+| `-et`, `--endTime` | `10e-9` | Final time in seconds |
+| `-Rs`, `--source-impedance` | `50` | Source resistance in ohms |
+| `-Rl`, `--load-impedance` | `50` | Load resistance in ohms |
+| `-fi`, `--functionIndex` | `1` | Source selector |
+| `-fp1`, `--functionparam1` | Source-dependent | First source parameter |
+| `-fp2`, `--functionparam2` | Source-dependent | Second source parameter |
+| `-vis`, `--visualisation` | `2` | Zero disables GLVis |
+
+Example step run:
+
+```bash
+mpirun -np 8 ./pcbtltsimp_sim -dt 0.005e-9 -Rs 25 -Rl 25 -fi 1
+```
+
+Example Gaussian-pulse run:
+
+```bash
+mpirun -np 8 ./pcbtltsimp_sim -dt 0.005e-9 -Rs 25 -Rl 25 \
+  -fi 0 -fp1 100e-12 -fp2 200e-12 -vis 0
+```
+
+### `pcbtltsimp_st`: staggered parallel solver
+
+This implementation first advances the magnetic field using the old electric
+field,
 
 ```text
-(ME - dt Msigma + dt MABC + source resistance + load resistance) E^(n+1)
-    = ME E^n + dt CBE B^(n+1) - prescribed source term
+MB B^(n+1) = MB B^n + dt CEB E^n,
 ```
 
-Conductivity and the absorbing-boundary term are fully implicit. The complete
-electric left-hand matrix is assembled in one `ParBilinearForm`; this avoids
-adding hypre ParCSR matrices with incompatible off-diagonal column maps on
-multiple MPI ranks.
+and then advances the electric field using the new magnetic field,
 
-Both fixed systems are solved with conjugate gradients and a hypre Jacobi
-smoother. The previous field is reused as the initial guess for the next solve.
-Both solvers use relative tolerance `1e-5` and absolute tolerance `1e-12`.
-The maximum iteration counts are 2000 for the electric solve and 1000 for the
-magnetic solve.
+```text
+(ME - dt Msigma + dt MABC + source/load resistance) E^(n+1)
+    = ME E^n + dt CBE B^(n+1) - prescribed source term.
+```
 
-The electric equation is uniformly scaled by `EScaling = 1/epsilon_` to keep
-its numerical coefficients away from very small physical permittivity values.
-The absorbing boundary and port-resistance factors include this same scaling.
-This does not change the exact solution or condition number. `BScaling` is a
-change of magnetic variable that must be applied consistently to both `MB` and
-`CBE`.
+The two systems use CG with hypre Jacobi preconditioning. This approach is
+usually cheaper per step than the coupled solver, but it is conditionally
+stable and therefore requires a timestep study.
+
+Principal defaults:
+
+| Option | Default | Meaning |
+|---|---:|---|
+| `-m`, `--mesh` | `trace-2.msh` | Input mesh |
+| `-o`, `--order` | `2` | Finite-element order; must be at least 1 |
+| `-dt`, `--deltaT` | `0.001e-9` | Timestep in seconds |
+| `-et`, `--endTime` | `3e-9` | Final time in seconds |
+| `-Rs`, `--source-impedance` | `50` | Source resistance in ohms |
+| `-Rl`, `--load-impedance` | `25` | Load resistance in ohms |
+| `-rd`, `--refine-distance` | `0.5e-3` | Refine near the trace; zero disables it |
+| `-rtol`, `--relative-tolerance` | `1e-5` | Relative tolerance for both CG solves |
+| `-si`, `--save-interval` | `0.01e-9` | Output interval; zero disables step output |
+| `-erm`, `--export-refined-mesh` | Off | Export refined MSH and VTK meshes |
+| `-vis`, `--visualisation` | `0` | Zero disables GLVis |
+
+The staggered solver currently uses only the hard-coded 200 ps exponential
+step; it does not expose `-fi`, `-fp1`, or `-fp2`.
+
+Example exploratory run:
+
+```bash
+mpirun -np 2 ./pcbtltsimp_st -dt 0.1e-12 -et 3e-9 -vis 0
+```
+
+For a faster, lower-order development run without local refinement:
+
+```bash
+mpirun -np 1 ./pcbtltsimp_st -dt 0.1e-12 -et 3e-9 \
+  -rd 0 -o 1 -si 0 -vis 0
+```
+
+### `pcbtltsim_v1`: serial legacy solver
+
+This is the original serial, fully coupled backward-Euler implementation. It
+uses serial MFEM data structures and the serial Schur-preconditioner code. It
+is useful as a reference when comparing serial and MPI assembly, but it is not
+the preferred implementation for new simulations.
+
+Run it directly without `mpirun`:
+
+```bash
+./pcbtltsim_v1 -dt 0.01e-9 -et 10e-9 -vis 0
+```
+
+It accepts `-Rs`, `-Rl`, `-o`, `-dt`, `-et`, `-fi`, `-fp1`, `-fp2`, matrix
+printing, visualization, and two legacy test switches. As noted above, its
+field source is currently hard-coded independently of the selectable waveform
+used for `out/sourcefunction.txt`.
 
 ## Mesh requirements
 
-The input must be a three-dimensional MFEM-readable mesh containing these named
-volume attribute sets:
+The input must be a three-dimensional MFEM-readable mesh containing these
+named volume attribute sets:
 
 ```text
 air
@@ -116,7 +202,7 @@ source_port
 load_port
 ```
 
-It must also contain these named boundary sets:
+It must contain these named boundary sets:
 
 ```text
 air_boundary
@@ -133,93 +219,68 @@ currently modeled 0.5 mm copper thickness.
 
 ## Building
 
-The build expects C++17, MPI, a parallel MFEM build, hypre, METIS,
-SuiteSparse, BLAS, and LAPACK. The paths in `makefile` are currently configured
-for the local MFEM trees used by this project.
+The build expects C++17, MFEM, hypre, METIS, SuiteSparse, BLAS, and LAPACK.
+The parallel programs additionally require MPI and a parallel MFEM build. The
+paths in `makefile` are configured for the local MFEM installations used by
+this project.
 
-Build the parallel executable with:
-
-```bash
-make pcbtltsimp
-```
-
-Build both serial and parallel executables with:
+Build all three programs:
 
 ```bash
 make
 ```
 
-## Running
-
-A recommended parallel run is:
+Or build them individually:
 
 ```bash
-mpirun -np 2 ./pcbtltsimp -dt 1e-13 -et 3e-9 -vis 0
+make pcbtltsim_v1
+make pcbtltsimp_sim
+make pcbtltsimp_st
 ```
 
-For a much faster exploratory run on the original mesh with first-order
-elements, use:
+Use `-h` to display the options compiled into a program, for example:
 
 ```bash
-mpirun -np 1 ./pcbtltsimp -dt 1e-13 -et 3e-9 -rd 0 -o 1 -si 0
+mpirun -np 1 ./pcbtltsimp_sim -h
+./pcbtltsim_v1 -h
 ```
-
-This is useful while developing, but its spatial accuracy must be checked
-against the refined, order-2 result before using it quantitatively.
-
-Use `./pcbtltsimp -h` to display all options. The principal options are:
-
-| Option | Default | Meaning |
-|---|---:|---|
-| `-m`, `--mesh` | `trace-2.msh` | Input mesh |
-| `-o`, `--order` | `2` | Electric finite-element order; must be at least 1 |
-| `-dt`, `--deltaT` | `1e-12` | Timestep in seconds; use a smaller value for stability |
-| `-et`, `--endTime` | `3e-9` | Final time in seconds |
-| `-rd`, `--refine-distance` | `0.5e-3` | Trace refinement radius in metres; zero disables refinement |
-| `-rtol`, `--relative-tolerance` | `1e-5` | Relative tolerance for both CG solves |
-| `-si`, `--save-interval` | `0.01e-9` | Diagnostic output interval; zero disables step output |
-| `-erm`, `--export-refined-mesh` | off | Save the refined mesh in MSH and VTK formats |
-| `-vis`, `--visualisation` | `0` | Zero disables GLVis; any nonzero value enables it |
-| `-Rs`, `--source-impedance` | `50` | Thevenin source resistance in ohms |
-| `-Rl`, `--load-impedance` | `25` | Load resistance in ohms |
-
-The default timestep reflects the current source code but is not recommended
-for `trace-2.msh`. Explicitly pass `-dt 1e-13` unless a convergence study
-supports another value.
 
 ## Output
 
-Rank zero writes the CSV-like text file:
+Both parallel programs write `output.txt` from rank zero. The coupled solver
+writes every timestep; the staggered solver writes according to `-si`. Rows
+contain
 
 ```text
-output.txt
+time, input_voltage, output_voltage, elapsed_wall_time
 ```
 
-Each row contains:
+For `pcbtltsimp_sim`, the last column is the wall time for that individual
+timestep. For `pcbtltsimp_st`, it is the wall time accumulated since the
+previous saved sample.
 
-```text
-time, input_voltage, output_voltage, step_wall_time
-```
+`pcbtltsim_v1` writes a timestamped file named
+`output_YYYYMMDD_HHMMSS.txt`. Its rows use the same quantities.
 
-Values are currently saved approximately every `0.01 ns`. Input and output
-voltages are surface-averaged tangential electric-field measurements on
-`plane_vin` and `plane_vout`.
+Input and output voltages are width-normalized tangential electric-field
+integrals on `plane_vin` and `plane_vout`. Both MPI programs perform the
+required global reductions; `pcbtltsimp_sim` additionally determines the plane
+normal so that the input and output voltage signs use a consistent convention.
 
-When visualization is enabled, the program sends parallel solutions to GLVis
-on `localhost:19916` and saves per-rank grid-function files below `glvis/`.
-The `out/` directory is cleared at program startup.
+When visualization is enabled, the parallel programs send fields to GLVis on
+`localhost:19916` and save per-rank grid-function files below `glvis/`. The
+`out/` directory is cleared at parallel-program startup.
 
-## Practical notes
+## Validation guidance
 
-- For this relatively small mesh, one MPI rank can be faster than two because
-  communication overhead may dominate. Benchmark the intended configuration.
-- Solver iteration printing is expensive during long runs. Reduce it further
-  when profiling if the current settings still produce unwanted output.
-- The source amplitude is 1 V. For a line close to 50 ohms driven through the
-  default 50-ohm source resistance, the initial incident voltage should be
-  approximately 0.5 V. The supplied geometry is closer to 75--80 ohms.
-- Validate the lumped ports with timestep refinement, mesh refinement, energy
-  balance, and comparison against transmission-line reflection coefficients.
-- Increasing the timestep beyond the staggered stability limit requires a
-  coupled implicit Maxwell update; changing CG tolerances cannot cure CFL
-  instability.
+- Repeat simulations with smaller timesteps and finer meshes.
+- Compare the measured propagation delay and reflections with transmission-line
+  estimates using the trace's characteristic impedance.
+- For a 1 V step with equal source and load resistances, the long-time voltage
+  should approach the voltage-divider value. With `Rs = Rl`, this is 0.5 V.
+- A finite Gaussian pulse returns toward zero; it does not have a 0.5 V
+  long-time limit.
+- Benchmark MPI rank counts. Communication overhead can make one rank faster
+  for the supplied small mesh.
+- Treat first-order or unrefined exploratory results as qualitative until they
+  agree with an order-2, refined calculation.

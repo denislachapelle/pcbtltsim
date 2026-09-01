@@ -757,12 +757,40 @@ DL260829: I add refinement based on distance to trace. but execution time become
 
 \newpage
 
-With this command the staggered version takes about 2s by 10ps, "mpirun -np 1 ./pcbtltsimp   -dt 1e-13 -et 3e-9   -rd 0 -o 2 -si 0.01e-9 -rtol 1e-2". From here I will return to the block method since I believe (and chatGPT) it will be faster. Notice rtol at 1e-2 and the nice result obtain in the next figure.\\
+With this command the staggered version takes about 2s by 10ps, "mpirun -np 1 ./pcbtltsimp\_st  -dt 1e-13 -et 3e-9   -rd 0 -o 2 -si 0.01e-9 -rtol 1e-2". From here I will return to the block method since I believe (and chatGPT) it will be faster. Notice rtol at 1e-2 and the nice result obtain in the next figure.\\
 
 \begin{figure}[H]
 	\includegraphics[width=0.8\textwidth]{figures/vinvout-15.png}
 	\caption{Voltage at the input and output port. Notice rtol at 1e-2.}
 \end{figure}
+
+\section{Go Back to Block Based Approach}
+
+\begin{itemize}
+	\item Bring all program files in master and rename them \_st for stagerred, \_sim for simple and \_v1 for the first implementation.
+	\item Modify the make file to make all these file.
+	\item  Begin with the branch simple file, which is renamed pcbtltsimp\_sim in the master branch.
+	\item Rename all matrice with the logical name such as ME, ME, CBE, CEB.
+	\item Add load term using voltage computed with the same operator.
+	\item Third item
+\end{itemize}
+
+Here we restart with the operators equations.
+
+\begin{equation}
+	{\color{red}
+		M_B \, \frac{\partial B}{\partial t} = C_{EB} \, E
+	}
+\end{equation}
+
+\begin{equation}
+	\begin{aligned}
+		{\color{red}
+			M_E \, \frac{\partial E}{\partial t} = C_{BE} \, B + M_\sigma \, E 
+			- LF_S \, J_{S} -  LF_L \, J_L
+		}
+	\end{aligned}
+\end{equation}\\
 
 
 

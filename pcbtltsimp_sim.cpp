@@ -38,11 +38,49 @@ int vis = 2;
 real_t Rs = 50.0;
 real_t Rl = 50.0;
 
+int functionIndex = 1;
+real_t fp1 = NAN;
+real_t fp2 = NAN;
+
 real_t mu_ = 1.256637061E-6;
 real_t epsilon_ = 8.8541878188E-12;
 real_t sigma_ = 59.59E6;
 
 const real_t BScaling = std::sqrt(mu_ * 4.0 * epsilon_) / 75.0;
+
+real_t SourceFunctionGaussianPulse(real_t t)
+{
+   // Gaussian pulse of width tw centered at tc, tapered to zero at 2*tc.
+   const real_t tw = std::isnan(fp1) ? 50e-9 : fp1;
+   const real_t tc = std::isnan(fp2) ? 100e-9 : fp2;
+   if (t >= 2.0 * tc) { return 0.0; }
+   return 4.0 * t / (2.0 * tc) * (1.0 - t / (2.0 * tc)) *
+          std::exp(-std::pow((t - tc) / tw, 2.0));
+}
+
+real_t SourceFunctionStep(real_t t)
+{
+   const real_t tau = std::isnan(fp1) ? 200e-12 : fp1;
+   return 1.0 - std::exp(-t / tau);
+}
+
+real_t SourceFunctionSine(real_t t)
+{
+   const real_t frequency = std::isnan(fp1) ? 200e6 : fp1;
+   return std::sin(2.0 * std::acos(-1.0) * frequency * t);
+}
+
+real_t SourceFunction(real_t t)
+{
+   switch (functionIndex)
+   {
+      case 0: return SourceFunctionGaussianPulse(t);
+      case 1: return SourceFunctionStep(t);
+      case 2: return SourceFunctionSine(t);
+      default: MFEM_ABORT("functionIndex must be 0, 1, or 2");
+   }
+   return 0.0;
+}
 
 real_t ComputeAreaP(ParMesh &mesh, const std::string &name)
 {
@@ -62,85 +100,101 @@ real_t ComputeAreaP(ParMesh &mesh, const std::string &name)
    return area_lf(ones);
 }
 
+struct PlaneGeometry
+{
+   real_t width;
+   real_t normalPolarity;
+};
+
+PlaneGeometry GetPlaneGeometry(ParMesh &mesh, const Array<int> &marker)
+{
+   real_t localYMin = std::numeric_limits<real_t>::max();
+   real_t localYMax = -std::numeric_limits<real_t>::max();
+   real_t localNormalX = 0.0;
+   Array<int> vertices;
+
+   for (int be = 0; be < mesh.GetNBE(); be++)
+   {
+      const int attribute = mesh.GetBdrAttribute(be);
+      if (!marker[attribute - 1]) { continue; }
+
+      ElementTransformation *transformation =
+         mesh.GetBdrElementTransformation(be);
+      transformation->SetIntPoint(
+         &Geometries.GetCenter(transformation->GetGeometryType()));
+      Vector normal(3);
+      CalcOrtho(transformation->Jacobian(), normal);
+      localNormalX += normal(0);
+
+      mesh.GetBdrElementVertices(be, vertices);
+      for (int vertex : vertices)
+      {
+         const real_t y = mesh.GetVertex(vertex)[1];
+         localYMin = std::min(localYMin, y);
+         localYMax = std::max(localYMax, y);
+      }
+   }
+
+   MPI_Comm comm = mesh.GetComm();
+   real_t globalYMin;
+   real_t globalYMax;
+   real_t globalNormalX;
+   MPI_Allreduce(&localYMin, &globalYMin, 1,
+                 MPITypeMap<real_t>::mpi_type, MPI_MIN, comm);
+   MPI_Allreduce(&localYMax, &globalYMax, 1,
+                 MPITypeMap<real_t>::mpi_type, MPI_MAX, comm);
+   MPI_Allreduce(&localNormalX, &globalNormalX, 1,
+                 MPITypeMap<real_t>::mpi_type, MPI_SUM, comm);
+
+   const real_t width = globalYMax - globalYMin;
+   MFEM_VERIFY(width > 0.0, "Voltage plane has zero width.");
+   MFEM_VERIFY(std::abs(globalNormalX) > 0.0,
+               "Voltage plane normal has zero x component.");
+   return {width, globalNormalX > 0.0 ? 1.0 : -1.0};
+}
+
 class ComputeVoltageP
 {
 private:
-   MPI_Comm comm;
-   string planeName;
    ParLinearForm lf;
    ParGridFunction &eField;
-   Vector yDirVec;
-   std::unique_ptr<VectorConstantCoefficient> yDirConst;
+   Vector yDirection;
+   std::unique_ptr<VectorConstantCoefficient> yDirectionCoefficient;
    real_t width;
+   real_t normalPolarity;
 
 public:
    ComputeVoltageP(ParGridFunction &eField_, const string &planeName_)
-      : comm(eField_.ParFESpace()->GetComm()),
-        planeName(planeName_),
-        lf(eField_.ParFESpace()),
+      : lf(eField_.ParFESpace()),
         eField(eField_),
-        yDirVec(3),
-        yDirConst(nullptr),
-        width(0.0)
+        yDirection(3),
+        yDirectionCoefficient(nullptr),
+        width(0.0),
+        normalPolarity(1.0)
    {
-      yDirVec = 0.0;
-      yDirVec(1) = 1.0;
-      yDirConst = std::make_unique<VectorConstantCoefficient>(yDirVec);
+      yDirection = 0.0;
+      yDirection(1) = 1.0;
+      yDirectionCoefficient =
+         std::make_unique<VectorConstantCoefficient>(yDirection);
 
       ParMesh *mesh = eField.ParFESpace()->GetParMesh();
       Array<int> marker =
-         mesh->bdr_attribute_sets.GetAttributeSetMarker(planeName);
+         mesh->bdr_attribute_sets.GetAttributeSetMarker(planeName_);
 
       lf.AddBoundaryIntegrator(
-         new VectorFEBoundaryTangentLFIntegrator(*yDirConst), marker);
+         new VectorFEBoundaryTangentLFIntegrator(*yDirectionCoefficient),
+         marker);
       lf.Assemble();
 
-      real_t local_ymin = std::numeric_limits<real_t>::max();
-      real_t local_ymax = -std::numeric_limits<real_t>::max();
-
-      Array<int> bdr_verts;
-      Array<int> &attrs =
-         mesh->bdr_attribute_sets.GetAttributeSet(planeName);
-
-      for (int be = 0; be < mesh->GetNBE(); be++)
-      {
-         const int battr = mesh->GetBdrAttribute(be);
-         bool selected = false;
-         for (int ai = 0; ai < attrs.Size(); ai++)
-         {
-            if (battr == attrs[ai])
-            {
-               selected = true;
-               break;
-            }
-         }
-         if (!selected) { continue; }
-
-         mesh->GetBdrElementVertices(be, bdr_verts);
-         for (int vi = 0; vi < bdr_verts.Size(); vi++)
-         {
-            const real_t *v = mesh->GetVertex(bdr_verts[vi]);
-            local_ymin = std::min(local_ymin, v[1]);
-            local_ymax = std::max(local_ymax, v[1]);
-         }
-      }
-
-      real_t global_ymin = local_ymin;
-      real_t global_ymax = local_ymax;
-      MPI_Allreduce(&local_ymin, &global_ymin, 1,
-                    MPITypeMap<real_t>::mpi_type, MPI_MIN, comm);
-      MPI_Allreduce(&local_ymax, &global_ymax, 1,
-                    MPITypeMap<real_t>::mpi_type, MPI_MAX, comm);
-
-      width = global_ymax - global_ymin;
-      MFEM_VERIFY(width > 0.0,
-                  "ComputeVoltageP: computed plane width is zero.");
+      const PlaneGeometry geometry = GetPlaneGeometry(*mesh, marker);
+      width = geometry.width;
+      normalPolarity = geometry.normalPolarity;
    }
 
    real_t GetVoltage() const
    {
       // ParLinearForm::operator() includes the global MPI sum.
-      return -lf(eField) / width;
+      return -normalPolarity * lf(eField) / width;
    }
 
    real_t GetWidth() const { return width; }
@@ -149,27 +203,56 @@ public:
 class M6OperatorP : public Operator
 {
 private:
-   const HypreParMatrix &M3;
+   MPI_Comm comm;
+   const HypreParMatrix &Msigma;
    const HypreParMatrix &MABC;
+   const Vector &LFL;
+   const Vector &LFS;
+   real_t loadFactor;
+   real_t sourceResistanceFactor;
 
 public:
-   M6OperatorP(const HypreParMatrix &M3_,
-               const HypreParMatrix &MABC_)
-      : Operator(M3_.Height(), M3_.Width()), M3(M3_), MABC(MABC_)
+   M6OperatorP(MPI_Comm comm_,
+               const HypreParMatrix &Msigma_,
+               const HypreParMatrix &MABC_,
+               const Vector &LFL_,
+               const Vector &LFS_,
+               real_t Rl_,
+               real_t loadPortArea,
+               real_t Rs_,
+               real_t sourcePortArea)
+      : Operator(Msigma_.Height(), Msigma_.Width()),
+        comm(comm_), Msigma(Msigma_), MABC(MABC_), LFL(LFL_), LFS(LFS_),
+        loadFactor(1.0 / (Rl_ * loadPortArea * loadPortArea)),
+        sourceResistanceFactor(1.0 / (Rs_ * sourcePortArea * sourcePortArea))
    {
    }
 
    void Mult(const Vector &x, Vector &y) const override
    {
-      M3.Mult(x, y);
+      Msigma.Mult(x, y);
       MABC.AddMult(x, y, -1.0);
+
+      real_t localIntegrals[2] = {LFL * x, LFS * x};
+      real_t globalIntegrals[2];
+      MPI_Allreduce(localIntegrals, globalIntegrals, 2,
+                    MPITypeMap<real_t>::mpi_type, MPI_SUM, comm);
+      y.Add(-loadFactor * globalIntegrals[0], LFL);
+      y.Add(-sourceResistanceFactor * globalIntegrals[1], LFS);
    }
 
    void AddMult(const Vector &x, Vector &y,
                 const real_t a = 1.0) const override
    {
-      M3.AddMult(x, y, a);
+      Msigma.AddMult(x, y, a);
       MABC.AddMult(x, y, -a);
+
+      real_t localIntegrals[2] = {LFL * x, LFS * x};
+      real_t globalIntegrals[2];
+      MPI_Allreduce(localIntegrals, globalIntegrals, 2,
+                    MPITypeMap<real_t>::mpi_type, MPI_SUM, comm);
+      y.Add(-a * loadFactor * globalIntegrals[0], LFL);
+      y.Add(-a * sourceResistanceFactor * globalIntegrals[1], LFS);
    }
 };
 
@@ -226,6 +309,8 @@ public:
       lhs11.SetDeltaT(dt);
       SetBlock(1, 1, &lhs11);
    }
+
+   //The Mult is handle by the BlockOperator base class Mult.
 };
 
 class PCBTraceOperatorP : public TimeDependentOperator
@@ -249,11 +334,14 @@ private:
 
    std::unique_ptr<HypreParMatrix> MB;
    std::unique_ptr<HypreParMatrix> ME;
-   std::unique_ptr<HypreParMatrix> M1;
-   std::unique_ptr<HypreParMatrix> M2;
-   std::unique_ptr<HypreParMatrix> M3;
+   std::unique_ptr<HypreParMatrix> CEB;
+   std::unique_ptr<HypreParMatrix> CBE;
+   std::unique_ptr<HypreParMatrix> Msigma;
    std::unique_ptr<HypreParMatrix> MABC;
    std::unique_ptr<HypreParMatrix> Dapprox;
+   std::unique_ptr<HypreParVector> LFL;
+   std::unique_ptr<HypreParVector> LFS;
+   
 
    std::unique_ptr<M6OperatorP> M6;
    std::unique_ptr<Lhs11OperatorP> lhs11;
@@ -297,6 +385,21 @@ public:
    {
       MPI_Comm_rank(comm, &myid);
 
+      Array<int> &attrsDielectric = mesh.attribute_sets.GetAttributeSet("dielectric");
+      Array<int> &attrsTrace = mesh.attribute_sets.GetAttributeSet("trace");
+      Array<int> &attrsGround = mesh.attribute_sets.GetAttributeSet("ground");
+      Array<int> &attrsSource = mesh.attribute_sets.GetAttributeSet("source_port");
+      Array<int> &attrsLoad = mesh.attribute_sets.GetAttributeSet("load_port");
+      Array<int> abcMarker = mesh.bdr_attribute_sets.GetAttributeSetMarker("air_boundary");
+   
+      MFEM_VERIFY(attrsDielectric.Size() == 1 &&
+                  attrsTrace.Size() == 1 &&
+                  attrsGround.Size() == 1 &&
+                  attrsSource.Size() == 1 &&
+                  attrsLoad.Size() == 1,
+                  "dielectric, trace, ground and port sets must each have one "
+                     "attribute.");
+
       trueOffsets[0] = 0;
       trueOffsets[1] = bTrueSize;
       trueOffsets[2] = eTrueSize;
@@ -306,8 +409,11 @@ public:
       sourceTrue = 0.0;
 
       sourcePortArea = ComputeAreaP(mesh, "source_port_top");
-      MFEM_VERIFY(sourcePortArea > 0.0,
-                  "source_port_top has zero area.");
+      MFEM_VERIFY(sourcePortArea > 0.0, "source_port_top has zero area.");
+      const real_t loadPortArea = ComputeAreaP(mesh, "load_port_top");
+      MFEM_VERIFY(loadPortArea > 0.0, "load_port_top has zero area.");
+      MFEM_VERIFY(Rs > 0.0 && Rl > 0.0,
+                  "Source and load impedances must be positive.");
 
       ConstantCoefficient minusOne(-1.0);
       ConstantCoefficient bScalingCoeff(BScaling);
@@ -315,38 +421,18 @@ public:
 
       Vector epsilon(mesh.attributes.Max());
       epsilon = epsilon_;
-      Array<int> &attrsDielectric =
-         mesh.attribute_sets.GetAttributeSet("dielectric");
-      MFEM_VERIFY(attrsDielectric.Size() == 1,
-                  "dielectric attribute set must have one attribute.");
       epsilon[attrsDielectric[0] - 1] = 4.0 * epsilon_;
       PWConstCoefficient pwEpsilon(epsilon);
 
       Vector minusSigma(mesh.attributes.Max());
       minusSigma = 0.0;
-
-      Array<int> &attrsTrace =
-         mesh.attribute_sets.GetAttributeSet("trace");
-      Array<int> &attrsGround =
-         mesh.attribute_sets.GetAttributeSet("ground");
-      Array<int> &attrsSource =
-         mesh.attribute_sets.GetAttributeSet("source_port");
-      Array<int> &attrsLoad =
-         mesh.attribute_sets.GetAttributeSet("load_port");
-
-      MFEM_VERIFY(attrsTrace.Size() == 1 && attrsGround.Size() == 1 &&
-                  attrsSource.Size() == 1 && attrsLoad.Size() == 1,
-                  "trace, ground and port sets must each have one attribute.");
-
       minusSigma[attrsTrace[0] - 1] = -sigma_;
       minusSigma[attrsGround[0] - 1] = -sigma_;
       minusSigma[attrsSource[0] - 1] = 0.0;
-      minusSigma[attrsLoad[0] - 1] = -sigma_;
+      minusSigma[attrsLoad[0] - 1] = 0.0;
       minusSigma[attrsDielectric[0] - 1] = 0.0;
       PWConstCoefficient pwMinusSigma(minusSigma);
 
-      Array<int> abcMarker =
-         mesh.bdr_attribute_sets.GetAttributeSetMarker("air_boundary");
       ConstantCoefficient airAdmittance(std::sqrt(epsilon_ / mu_));
 
       // Magnetic mass matrix.
@@ -367,40 +453,37 @@ public:
          ME.reset(form.ParallelAssemble());
       }
 
-      // M1: ND trial -> RT test.
+      // CEB: ND trial -> RT test.
       {
          ParMixedBilinearForm form(&EFESpace, &BFESpace);
          form.AddDomainIntegrator(new MixedVectorCurlIntegrator(minusOne));
          form.Assemble();
          form.Finalize();
-         M1.reset(form.ParallelAssemble());
+         CEB.reset(form.ParallelAssemble());
       }
 
-      // M2: RT trial -> ND test.
+      // CBE: RT trial -> ND test.
       {
          ParMixedBilinearForm form(&BFESpace, &EFESpace);
-         form.AddDomainIntegrator(
-            new MixedVectorWeakCurlIntegrator(oneOverMu));
+         form.AddDomainIntegrator(new MixedVectorWeakCurlIntegrator(oneOverMu));
          form.Assemble();
          form.Finalize();
-         M2.reset(form.ParallelAssemble());
+         CBE.reset(form.ParallelAssemble());
       }
 
-      // Conductivity matrix M3, whose coefficient is -sigma.
+      // Conductivity matrix Msigma, whose coefficient is -sigma.
       {
          ParMixedBilinearForm form(&EFESpace, &EFESpace);
-         form.AddDomainIntegrator(
-            new MixedVectorMassIntegrator(pwMinusSigma));
+         form.AddDomainIntegrator(new MixedVectorMassIntegrator(pwMinusSigma));
          form.Assemble();
          form.Finalize();
-         M3.reset(form.ParallelAssemble());
+         Msigma.reset(form.ParallelAssemble());
       }
 
       // Silver-Mueller absorbing-boundary matrix.
       {
          ParBilinearForm form(&EFESpace);
-         form.AddBoundaryIntegrator(
-            new VectorFEMassIntegrator(airAdmittance), abcMarker);
+         form.AddBoundaryIntegrator(new VectorFEMassIntegrator(airAdmittance), abcMarker);
          form.Assemble();
          form.Finalize();
          MABC.reset(form.ParallelAssemble());
@@ -408,19 +491,16 @@ public:
 
       // Assemble the fixed-Dt lower-right matrix directly, avoiding parallel
       // sparse-matrix additions with potentially different off-diagonal maps:
-      // D = ME - dt*M3 + dt*MABC.
+      // D = ME - dt*Msigma + dt*MABC.
       {
          Vector dDomainCoeff(epsilon);
          dDomainCoeff.Add(-assembledDt, minusSigma);
          PWConstCoefficient pwDDomain(dDomainCoeff);
-         ConstantCoefficient dBoundaryCoeff(
-            assembledDt * std::sqrt(epsilon_ / mu_));
+         ConstantCoefficient dBoundaryCoeff(assembledDt * std::sqrt(epsilon_ / mu_));
 
          ParBilinearForm form(&EFESpace);
-         form.AddDomainIntegrator(
-            new VectorFEMassIntegrator(pwDDomain));
-         form.AddBoundaryIntegrator(
-            new VectorFEMassIntegrator(dBoundaryCoeff), abcMarker);
+         form.AddDomainIntegrator(new VectorFEMassIntegrator(pwDDomain));
+         form.AddBoundaryIntegrator(new VectorFEMassIntegrator(dBoundaryCoeff), abcMarker);
          form.Assemble();
          form.Finalize();
          Dapprox.reset(form.ParallelAssemble());
@@ -430,9 +510,9 @@ public:
       {
          MB->Print("out/MBp");
          ME->Print("out/MEp");
-         M1->Print("out/M1p");
-         M2->Print("out/M2p");
-         M3->Print("out/M3p");
+         CEB->Print("out/CEBp");
+         CBE->Print("out/CBEp");
+         Msigma->Print("out/Msigmap");
          MABC->Print("out/MABCp");
          Dapprox->Print("out/Dapproxp");
       }
@@ -454,14 +534,38 @@ public:
             jSrcCoeff.UpdateCoefficient(attrsSource[i], zCoeff);
          }
 
-         ParLinearForm sourceForm(&EFESpace);
-         sourceForm.AddDomainIntegrator(
-            new VectorFEDomainLFIntegrator(jSrcCoeff));
-         sourceForm.Assemble();
-         sourceForm.ParallelAssemble(sourceTrue);
+         ParLinearForm lf(&EFESpace);
+         lf.AddDomainIntegrator(new VectorFEDomainLFIntegrator(jSrcCoeff));
+         lf.Assemble();
+         LFS.reset(lf.ParallelAssemble());
       }
 
-      M6 = std::make_unique<M6OperatorP>(*M3, *MABC);
+      // Parallel true-DOF load vector.
+      {
+         Vector zero3(3); zero3 = 0.0;
+         Vector zdir(3); zdir = 0.0; zdir(2) = 1.0;
+         VectorConstantCoefficient zeroCoeff(zero3);
+         VectorConstantCoefficient zCoeff(zdir);
+         PWVectorCoefficient jLoadCoeff(3);
+         
+         for (int attr = 1; attr <= mesh.attributes.Max(); attr++)
+         {
+            jLoadCoeff.UpdateCoefficient(attr, zeroCoeff);
+         }
+         for (int i = 0; i < attrsSource.Size(); i++)
+         {
+            jLoadCoeff.UpdateCoefficient(attrsLoad[i], zCoeff);
+         }
+
+         ParLinearForm lf(&EFESpace);
+         lf.AddDomainIntegrator(new VectorFEDomainLFIntegrator(jLoadCoeff));
+         lf.Assemble();
+         LFL.reset(lf.ParallelAssemble());
+      }
+
+      M6 = std::make_unique<M6OperatorP>(comm, *Msigma, *MABC, *LFL, *LFS,
+                                        Rl, loadPortArea,
+                                        Rs, sourcePortArea);
       lhs11 = std::make_unique<Lhs11OperatorP>(*ME, *M6, assembledDt);
 
       ML = std::make_unique<BlockOperator>(trueOffsets);
@@ -469,8 +573,8 @@ public:
       ML->SetBlock(1, 1, ME.get());
 
       MR = std::make_unique<BlockOperator>(trueOffsets);
-      MR->SetBlock(0, 1, M1.get());
-      MR->SetBlock(1, 0, M2.get());
+      MR->SetBlock(0, 1, CEB.get());
+      MR->SetBlock(1, 0, CBE.get());
       MR->SetBlock(1, 1, M6.get());
 
       lhsOp = std::make_unique<LhsOperatorP>(*ML, *MR, *lhs11);
@@ -485,7 +589,7 @@ public:
       linearSolver = std::make_unique<FGMRESSolver>(comm);
       linearSolver->SetOperator(*lhsOp);
       linearSolver->SetPreconditioner(*preconditioner);
-      linearSolver->SetRelTol(1e-2);
+      linearSolver->SetRelTol(1e-4);
       linearSolver->SetAbsTol(1.0e-12);
       linearSolver->SetMaxIter(1000);
       linearSolver->SetKDim(150);
@@ -515,10 +619,9 @@ public:
       lhsOp->SetDeltaT(dt);
       MR->Mult(x, *RHS);
 
-      const real_t tau = 200.0e-12;
-      const real_t current = 1.0 - std::exp(-(GetTime() + dt) / tau);
-      const real_t source = current / sourcePortArea;
-      RHS->GetBlock(1).Add(-source, sourceTrue);
+      const real_t sourceVoltage = SourceFunction(GetTime() + dt);
+      const real_t source = sourceVoltage / (Rs * sourcePortArea);
+      RHS->GetBlock(1).Add(-source, *LFS);
 
       if (havePreviousK)
       {
@@ -573,6 +676,13 @@ int main(int argc, char *argv[])
                   "Finite element order.");
    args.AddOption(&deltaT, "-dt", "--deltaT", "Time step.");
    args.AddOption(&endTime, "-et", "--endTime", "Final time.");
+   args.AddOption(&functionIndex, "-fi", "--functionIndex",
+                  "Source: 0=Gaussian pulse, 1=step, 2=sine.");
+   args.AddOption(&fp1, "-fp1", "--functionparam1",
+                  "Source parameter 1: Gaussian width [s], step time "
+                  "constant [s], or sine frequency [Hz].");
+   args.AddOption(&fp2, "-fp2", "--functionparam2",
+                  "Source parameter 2: Gaussian center time [s].");
    args.AddOption(&printMatrix,
                   "-prm", "--printmatrix",
                   "-dnprm", "--donotprintmatrix",
@@ -586,6 +696,12 @@ int main(int argc, char *argv[])
       if (myid == 0) { args.PrintUsage(cout); }
       return 1;
    }
+   MFEM_VERIFY(functionIndex >= 0 && functionIndex <= 2,
+               "functionIndex must be 0, 1, or 2.");
+   MFEM_VERIFY(std::isnan(fp1) || fp1 > 0.0,
+               "functionparam1 must be positive.");
+   MFEM_VERIFY(std::isnan(fp2) || fp2 > 0.0,
+               "functionparam2 must be positive.");
    if (myid == 0) { args.PrintOptions(cout); }
 
    CleanOutDirP(comm);
