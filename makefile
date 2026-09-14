@@ -3,15 +3,15 @@
 # this file compile all programs developped while experimenting with mfem.
 #
 
-MFEM_DIR48 ?= /mnt/c/mfem/mfem-4.8
-MFEM_BUILD_DIR48 ?= /mnt/c/mfem/mfem-4.8
+MFEM_DIR ?= /mnt/c/mfem/mfem-4.8
+MFEM_BUILD_DIR ?= /mnt/c/mfem/mfem-4.8
 
-MFEM_P_DIR48 ?= /mnt/c/mfem/mfem-4.8p
-MFEM_P_BUILD_DIR48 ?= /mnt/c/mfem/mfem-4.8p
+MFEM_P_DIR ?= /mnt/c/mfem/mfem-4.10p
+MFEM_P_BUILD_DIR ?= /mnt/c/mfem/mfem-4.10p
 
 GMSH_DIR ?= /
 
-all: pcbtltsim_v1 pcbtltsimp_sim pcbtltsimp_st 
+all: pcbtltsim_v1 pcbtltsimp_fc pcbtltsimp_st 
 
 pcbtltsim_v1: pcbtltsim_v1.cpp mytools.cpp schurprec.cpp
 	g++ -g -O0 -std=c++17 -fmax-errors=5 \
@@ -57,20 +57,20 @@ pcbtltsimp_st: pcbtltsimp_st.cpp mytoolsp.cpp schurprecp.cpp
 
 
 
-pcbtltsimp_sim: pcbtltsimp_sim.cpp mytoolsp.cpp schurprecp.cpp
+pcbtltsimp_fc: pcbtltsimp_fc.cpp mytoolsp.cpp schurprecp.cpp
 	mpicxx -g -O3 -std=c++17 -fmax-errors=5 \
-  -I/mnt/c/mfem/mfem-4.8p \
+  -I$(MFEM_P_DIR) \
   -I/mnt/c/mfem/SuiteSparse/include \
   -I/mnt/c/mfem/hypre-2.33.0/src/hypre/include \
-  pcbtltsimp_sim.cpp mytoolsp.cpp schurprecp.cpp \
-  -L/mnt/c/mfem/mfem-4.8p -lmfem \
+  pcbtltsimp_fc.cpp mytoolsp.cpp schurprecp.cpp \
+  -L$(MFEM_P_DIR) -lmfem \
   -L/mnt/c/mfem/hypre-2.33.0/src/hypre/lib -lHYPRE \
   /mnt/c/mfem/metis-4.0.3/libmetis.a \
   -L/usr/lib/x86_64-linux-gnu \
   -lumfpack -lcholmod -lcamd -lccolamd -lcolamd \
   -lamd -lklu -lsuitesparseconfig \
   -lblas -llapack \
-  -o pcbtltsimp_sim
+  -o pcbtltsimp_fc
 
 
 

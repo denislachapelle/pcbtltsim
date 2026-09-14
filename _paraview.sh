@@ -1,0 +1,1 @@
+LIBGL_ALWAYS_SOFTWARE=true GALLIUM_DRIVER=llvmpipe paraview

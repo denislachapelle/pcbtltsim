@@ -10,13 +10,7 @@
 \usepackage[most]{tcolorbox}
 \usepackage{xcolor}
 
-
-
-
-
 \title{Transient Simulation of PCB trace using MFEM Library; PCB trace extracted from Kicad and meshing done in GMSH}
-
-
 
 \author{Denis Lachapelle}
 \date{August 2026}
@@ -31,322 +25,532 @@
 \tableofcontents
 
 \section{Introduction}
-The ultimate goal of this project is to simulate in 3D a PCB trace in transient mode. Think of a trace over a full ground plane, a trace with a plane opening underneath, the effect of a via, etc.\\
+This document describes the fully coupled parallel implementation in
+\texttt{pcbtltsimp\_fc.cpp}, together with its helpers in
+\texttt{mytoolsp.cpp} and \texttt{schurprecp.cpp} (reviewed September 2026).
+The program simulates three-dimensional transient electromagnetic propagation
+along a PCB trace with a conducting ground, dielectric, surrounding air, a
+voltage source with series resistance, and a resistive load.
 
-The source shall be a a step, a sine wave, a pulse, all with a resistive source impedance. The transmission line shall be terminated with a resistive load.\\
+MFEM provides the finite elements, MPI distributes the mesh and algebra, and
+hypre supplies distributed matrices and preconditioning. The electric field
+$E$ and magnetic flux density $B$ are advanced together from zero initial
+fields. This executable uses neither staggered stepping nor a scalar/vector
+potential formulation. It accepts an existing mesh; KiCad extraction and Gmsh
+mesh generation are separate preprocessing tasks.
 
-For a first version the PCB model will be done directly in GMSH but ultimately the PCB will be in Kicad. The named trace will be extracted and them meshing done using GMSH.\\
-
-The resulting signal at different points on the traces will be plotted using gnuplot.\\
-
-DL260812: A serial version works with a current source and a shorted load. A parallel version work the same too. But both are too slow to scale. I will work on a version where the time stepping is staggered, E and B are stepped one by one and offset by $\frac{1}{2}$ sample.
-
-DL260831: Decide to return to fully coupled and block based approach. The document pcbtltsim.pdf can be useful, but is outdated by this one.
-
-\subsection{Go Back to Block Based Approach}
-
-\begin{itemize}
-	\item Bring all program files in master and rename them \_st for stagerred, \_sim for simple and \_v1 for the first implementation.
-	\item Modify the make file to make all these file.
-	\item  Begin with the branch simple file, which is renamed pcbtltsimp\_sim in the master branch.
-	\item Rename all matrice with the logical name such as ME, ME, CBE, CEB.
-	\item Add load term using voltage computed with the same operator.
-	\item etc...
-\end{itemize}
+Available excitations are a tapered Gaussian pulse, an exponentially rising
+step, and a sinusoid. Input/output voltage histories and field snapshots are
+written for subsequent plotting and visualization. The final figures retain
+historical runs; their commands and parameters are not the current defaults.
+The older \texttt{pcbtltsim.tex} remains a development history.
 
 \section{Theory}
 
 \subsection{The Maxwell Equations}
 
 \begin{equation}
-	\nabla \times E = -\frac{\partial B}{\partial t}
+   \nabla \times E = -\frac{\partial B}{\partial t}
 \end{equation}
 \begin{equation}
-	\nabla \times H = J + \frac{\partial D}{\partial t}
+   \nabla \times H = J + \frac{\partial D}{\partial t}
 \end{equation}
 \begin{equation}
-	\nabla \cdot D = \rho
+   \nabla \cdot D = \rho
 \end{equation}
 \begin{equation}
-	\nabla \cdot B = 0.
+   \nabla \cdot B = 0.
 \end{equation}
 
 \begin{equation}
-	D = \epsilon E
+   D = \epsilon E
 \end{equation}
 \begin{equation}
-	B = \mu H
+   B = \mu H
 \end{equation}
 \begin{equation}
-	J = \sigma E
+   J = \sigma E
 \end{equation}
 
-Here we assume $\epsilon$ and $\mu$ are scalar, which is true for isotropic material.\\
+Here $\epsilon$ and $\mu$ are scalar, time-independent isotropic material coefficients.\\
 
 We will derive two first order equations one for $\frac{\partial B}{\partial t}$ and one for $\frac{\partial E}{\partial t}$.\\
 
 Equations 1 and 2 can be rewrite keeping $\frac{\partial}{\partial t}$ on the left side.
 
 \begin{equation}
-	\frac{\partial B}{\partial t} = -  \nabla \times E
+   \frac{\partial B}{\partial t} = -  \nabla \times E
 \end{equation}
 \begin{equation}
-	\frac{\partial D}{\partial t} = \nabla \times H  - J 
+   \frac{\partial D}{\partial t} = \nabla \times H  - J
 \end{equation}
 
 Using equations 5 and 6 we can replace D and H by E and B.
 
 \begin{equation}
-	\frac{\partial E}{\partial t} = \epsilon^{-1}  \nabla \times (\mu^{-1} B)  - \epsilon^{-1} J 
+   \frac{\partial E}{\partial t} = \epsilon^{-1}  \nabla \times (\mu^{-1} B)  - \epsilon^{-1} J
 \end{equation}
 
-Using equation 7 we can eliminate J, Note that J is composed of $J_v$, $J_s$ and $J_l$; current density in the volume, current density at the source port and current density at the load port.
+For the conduction current $J_v=\sigma E$, while $J_s$ and $J_l$ denote the separately imposed source and load port current densities. Substitution gives
 
 \begin{equation}
-	\frac{\partial E}{\partial t} = \epsilon^{-1}  \nabla \times (\mu^{-1} B)  - \epsilon^{-1} \sigma E - \epsilon^{-1} J_s - \epsilon^{-1} J_l  
+   \frac{\partial E}{\partial t} = \epsilon^{-1}  \nabla \times (\mu^{-1} B)  - \epsilon^{-1} \sigma E - \epsilon^{-1} J_s - \epsilon^{-1} J_l
 \end{equation}
 
 Equations 8 and 11 are the equations we will time step.\\
 
-\section{Input Output Port Approach}
-The input and output current will be feed using uniform current density volume connected to both the trace and the ground at the source point and the load point.\\
- 
-\subsection{Input Port}
-The input will be a source $V_s$ with a source resistor $R_s$.\\
+\section{Input and Output Ports}
+The source and load occupy volume regions bridging ground and trace. Each
+uses a uniform current density in the $z$ direction. Let $L_S=LF_S$ and
+$L_L=LF_L$ denote the assembled true-DOF vectors obtained with
+\texttt{VectorFEDomainLFIntegrator} and coefficient $(0,0,1)$ in the respective
+port, zero elsewhere. For $p\in\{S,L\}$,
+\[
+ (L_p)_i=\int_{\Omega_p} \boldsymbol{e}_z\cdot\boldsymbol{\phi}_i\,d\Omega.
+\]
+The cross-sectional areas $A_S,A_L$ are boundary integrals of one over
+\texttt{source\_port\_top} and \texttt{load\_port\_top}. They are areas, not
+port volumes. Both areas and resistances must be positive. Bulk conductivity
+is zero in both ports because the circuit terms supply their currents.
 
-To compute $j_{S}$ we need to get the $V_{in}$, the voltage at the input port, so that $j_{S} = \frac{V_s}{R_s A_{S}} - \frac{V_{in}}{R_s  A_{S}}$.\\
+\subsection{Voltages and signs used by the circuit model}
+With the code's $+z$ port vectors, the physical port voltage convention is
+\[
+ V_p=-\frac{L_p^T E}{A_p}.
+\]
+Using the same functional for current injection and voltage feedback gives
+\[
+ j_S=\frac{V_S(t)-V_S^{\mathrm{port}}}{R_S A_S}
+     =\frac{V_S(t)}{R_S A_S}+\frac{L_S^T E}{R_S A_S^2},
+ \qquad
+ j_L=-\frac{V_L^{\mathrm{port}}}{R_L A_L}
+     =\frac{L_L^T E}{R_L A_L^2}.
+\]
+Here $V_S(t)$ is the imposed source waveform and $V_S^{\mathrm{port}}$ is the
+voltage across the source port. Ampere's equation contains $-L_Sj_S-L_Lj_L$,
+so both resistive feedback terms have negative signs on its right-hand side.
+They are dissipative, not positive feedback. The volume port projections are
+MPI global dot products. No dense outer-product matrices are formed.
 
-$j_{S}$: Source current density, a scalar.\\
-$A_{S}$: Source volume area.
+\subsection{Coordinate-plane voltages recorded for measurement}
+\texttt{ComputeVoltageP} receives the grid function holding the electric field
+and six coordinate limits in meters, in this order:
+\begin{verbatim}
+ComputeVoltageP(EGF, xp, xm, yp, ym, zp, zm, n, m)
+\end{verbatim}
+The suffixes \texttt{p} and \texttt{m} mean maximum and minimum, respectively.
+The current voltage convention requires a $yz$ plane: $x_p=x_m$, $y_p>y_m$,
+and $z_p>z_m$. All MPI ranks must construct it with identical limits.
+The measurement is
+\[
+ V=-\frac{1}{y_p-y_m}\int_{y_m}^{y_p}\int_{z_m}^{z_p}
+ E_z(x_p,y,z)\,dz\,dy.
+\]
+Thus a constant $E_z$ gives $V=-E_z(z_p-z_m)$. The negative sign defines the
+voltage from the lower $z$ limit to the upper one; it no longer depends on
+mesh-face normal orientation. These measurements do not feed the port circuit
+equations.
 
+The constructor divides the rectangle into $n$ equal intervals along $y$
+and $m$ along $z$, and samples at the centers of the resulting cells:
+\[
+ y_i=y_m+(i+\tfrac12)\frac{y_p-y_m}{n},\qquad
+ z_j=z_m+(j+\tfrac12)\frac{z_p-z_m}{m},
+\]
+for $i=0,\ldots,n-1$ and $j=0,\ldots,m-1$. The midpoint approximation is
+\[
+ V\approx-\frac{z_p-z_m}{nm}
+       \sum_{i=0}^{n-1}\sum_{j=0}^{m-1} E_z(x_p,y_i,z_j).
+\]
+Both counts must be positive. They default to 32 each; main explicitly sets
+\texttt{voltageSamplesY} and \texttt{voltageSamplesZ} to 32. Increase these
+counts to check sampling convergence, especially across thin regions or rapidly
+varying fields. This uniform sampling does not integrate each element's
+intersection exactly.
 
-\subsection{Output Port}
-The output will be loaded with a resistor $R_L$. The same reasoning of the input port applies to the output port. The load current density is taken in the $-z$ direction, so the scalar load term is written as $j_{L} = -\frac{V_{out}}{R_L A_{L}}$.\\
+The plane may pass through volume elements without a named mesh surface.
+\texttt{ParMesh::FindPoints} locates the same sample grid collectively on all
+MPI ranks and assigns each point to one rank, even at a shared interface.
+Local element indices and reference coordinates are cached once. Each call to
+\texttt{GetVoltage} evaluates the current field at the owned points, globally
+sums $E_z$, and applies the weight above. The mesh and FE space must not change
+after construction. Geometry support is determined by MFEM point location;
+there is no affine-cell restriction in this class. Construction fails if any
+sample cannot be located. Only sample locations are checked, so this does not
+prove that every point of the rectangle lies inside the mesh.
 
+For the application's default locations, \texttt{GetPlaneBounds} obtains the
+coordinate bounds of \texttt{plane\_vin} and \texttt{plane\_vout} with MPI
+minimum/maximum reductions. Main passes those six limits and the two sample counts to the constructor.
+Those names are only a convenience for choosing default rectangles; callers
+may instead supply coordinates anywhere inside the supported mesh.
 
-$j_{L}$: Trace load current density, a scalar.\\
-$A_{L}$: lLoad volume area.
+\section{Discretization and Material Model}
+The electric field uses curl-conforming Nedelec elements,
+\texttt{ND\_FECollection(order,3)}, and $B$ uses divergence-conforming
+Raviart--Thomas elements, \texttt{RT\_FECollection(order-1,3)}.
+The order must be at least one. The distributed state is
+$U=[B,E]^T$ on parallel true degrees of freedom, excluding duplicate shared
+unknowns. \texttt{ParGridFunction} objects are reconstructed for measurements
+and visualization. There is no additional divergence-constraint solve or
+charge-density unknown in this implementation.
 
-\subsection{Computing Voltage at the Ports for Measurement, not simulation}
-To get the voltage at input port a line integral shall be done between the ground plane center and the trace center. Ground plane location correspond to the source connection to the ground plane. To improve the numerical robustness it is better to widen the line and make a surface integral and then divide by the width; this will be the average voltage.\\
+The fixed isotropic coefficients in SI units are
+\[
+ \mu=1.256637061\times10^{-6}\ \mathrm{H/m},\qquad
+ \epsilon_0=8.8541878188\times10^{-12}\ \mathrm{F/m}.
+\]
+Permittivity is $4\epsilon_0$ in \texttt{dielectric} and $\epsilon_0$ elsewhere.
+Conductivity is $59.59\times10^6\ \mathrm{S/m}$ in \texttt{trace} and
+\texttt{ground}, and zero elsewhere. These are source-code constants, not
+command-line material parameters. Conductors are modeled as finite-conductivity
+volumes. The external \texttt{air\_boundary} uses a Silver--Mueller absorbing
+term with admittance $Y_0=\sqrt{\epsilon_0/\mu}$; it is not a PML.
 
-I use use a LinearForm with a boundary integrator, lf->AddBoundaryIntegrator(new VectorFEBoundaryTangentLFIntegrator(*zDirCoeff)), the zDirCoeff is (0, 0, 0) every wehre ecxepted in the interior plane it is (0,1, 0) so that the integration is only the z component. Note the plane is align with the y-z plane.\\
-
-The linearform will assemble the vector p, so to get the voltage compute $V = \frac{p^T E}{W}$, where $E$ are the E-field components and $W$ the width of the rectangle (y-direction.)\\
-
-THE SIGN OF THE RESULTING VOLTAGE MAY NEED TO BE ADJUSTED.\\
-
-\subsection{Computing Voltage at the Ports for the Simulation}
-To get the voltage at input port a line integral shall be done between the ground plane center and the trace center within the port. Ground plane location correspond to the source connection to the ground plane. To improve the numerical robustness and simplify simulation equation it is better to integrate over the port volume and then divide by the area of the port; this will be the average voltage.\\
-
-I use use a LinearForm with a domain integrator, lf->AddDomainIntegrator(new VectorFEDomainLFIntegrator(jLoadCoeff)). jLoadCoeff is in z direction.\\
-
-So as example $j_{L} = -\frac{V_{out}}{R_L A_{L}}$ will be $\frac{LF_L^T \, E}{A_L^2 \, R_L}$.\\
-
-THE SIGN OF THE RESULTING VOLTAGE MAY NEED TO BE ADJUSTED.\\
+The semidiscrete equations actually assembled are
+\begin{align}
+ M_B\dot B &= C_{EB}E,\\
+ M_E\dot E &= C_{BE}B+M_6 E-L_S\frac{V_S(t)}{R_S A_S},\\
+ M_6 &= M_\sigma-M_{ABC}
+       -\frac{L_S L_S^T}{R_S A_S^2}
+       -\frac{L_L L_L^T}{R_L A_L^2}.
+\end{align}
+Here $M_\sigma$ already contains the negative coefficient $-\sigma$.
+The operators are assembled as follows:
+\begin{itemize}
+ \item $M_B$: \texttt{VectorFEMassIntegrator}, coefficient one.
+ \item $M_E$: \texttt{VectorFEMassIntegrator}, coefficient $\epsilon$.
+ \item $C_{EB}$: \texttt{MixedVectorCurlIntegrator}, ND trial to RT test,
+ coefficient $-1$.
+ \item $C_{BE}$: \texttt{MixedVectorWeakCurlIntegrator}, RT trial to ND test,
+ coefficient $1/\mu$.
+ \item $M_\sigma$: \texttt{MixedVectorMassIntegrator}, coefficient $-\sigma$.
+ \item $M_{ABC}$: boundary \texttt{VectorFEMassIntegrator}, coefficient $Y_0$,
+ restricted to \texttt{air\_boundary}.
+\end{itemize}
+\texttt{ParallelAssemble} produces distributed true-DOF matrices and port
+vectors. \texttt{M6OperatorP} applies the loss matrices and both rank-one port
+terms, batching the two global port projections into one MPI reduction.
+The spatial matrices and fixed-step preconditioning data are built once.
 
 \section{Time Stepping}
+\subsection{Backward Euler}
 
-Time stepping will be done with backward Euler method.
-
-\section{Discretization}
-Can I go directly to MFEM implementation without going through all the calculations of weak form? Lets try...\\
-
-Trial functions for E-field are Nédelec.\\
-Trial functions for B-field are Raviart-Thomas.\\
+The coupled field equations can be written as
 
 \begin{equation}
-	\frac{\partial B}{\partial t} = -  \nabla \times E
-\end{equation}
-
-\begin{equation}
-	\int_{\Omega} \frac{\partial B}{\partial t} \, \cdot \, W_B \, d\Omega = -  \int_{\Omega} \nabla \times E \, \cdot \, W_B \, d\Omega
-\end{equation}
-
-
-
-\begin{equation}
-	{\color{red}
-	M_B \, \frac{\partial B}{\partial t} = C_{EB} \, E
-}
-\end{equation}
-
-\begin{equation}
-\begin{aligned}
-	\epsilon \, \frac{\partial E}{\partial t} =  \nabla \times (\mu^{-1} B)  - \sigma E
-	 -  J_{S} -  J_{L}
-\end{aligned}
-\end{equation}
-
-\begin{equation}
-\begin{aligned}
-	\int_{\Omega} \epsilon \, \frac{\partial E}{\partial t} \cdot W_E d\Omega = \int_{\Omega} \nabla \times (\mu^{-1} B) \cdot W_E d\Omega - \int_{\Omega} \sigma E \cdot W_E d\Omega  \\
-	-  \int_{\Omega_{S}} J_{S} \cdot W_E \, d\Omega_L - \int_{\Omega_L} J_L \cdot W_E \, d\Omega_L
-\end{aligned}
-\end{equation}
-
-
-\begin{equation}
-\begin{aligned}
-	{\color{red}
-	M_E \, \frac{\partial E}{\partial t} = C_{BE} \, B + M_\sigma \, E 
-	- LF_S \, J_{S} -  LF_L \, J_L
-}
-\end{aligned}
-\end{equation}\\
-
-Recall previously computed equations ...\\
-$j_L = - \frac{LF_L^T \, E}{A_L} \, \frac{1}{R_L \, A_L}$\\
-
-$j_S = \frac{V_S}{R_s A_S} - \frac{LF_S^T \, E}{A_S} \, \frac{1}{R_S \, A_S}$\\
-
-Then equation 21 becomes ...\\
-
-\begin{equation}
-\begin{aligned}
-	M_E \, \frac{\partial E}{\partial t} =
-	C_{BE} \, B +
-	M_\sigma \, E \\
-	- LF_S \,\frac{V_S}{R_s A_S} + LF_S \frac{LF_S^T \, E}{A_S} \, \frac{1}{R_S \, A_S}\\
-	 + LF_L \, \frac{LF_L^T \, E}{A_L} \, \frac{1}{R_L \, A_L}
-    + Boundary
-\end{aligned}
-\end{equation}\\
-
-\begin{equation}
-	\begin{aligned}
-		M_E \, \frac{\partial E}{\partial t} =
-		C_{BE} \, B +
-		M_6 \, E \\
-		- LF_S \,\frac{V_S}{R_s A_S} \\
-		+ Boundary
-	\end{aligned}
-\end{equation}\\
-
-
-$M_B$: BilinearForm with VectorFEMassIntegrator, with scalar coeff of 1.0.
-
-$C_{EB}$: MixedBilinearForm with MixedVectorCurlIntegrator, with scalar coefficient of -1.0. Note the curl operate on E-field, not on test function.\\
-
-$M_E$: BilinearForm with VectorFEMassIntegrator, with scalar coeff of $\epsilon$.
-
-$C_{BE}$: MixedBilinearForm with MixedVectorWeakCurlIntegrator, with scalar coeff $\mu^{-1}$.
-
-$M_\sigma$: MixedBilinearForm with MixedVectorMassIntegrator, with scalar coeff $-\sigma$.
-
-$LF_S$: LinearForm with VectorFEDomainLFIntegrator, with piecewise constant coefficiient all $0$ except $[0.0, 0.0, 1.0]$ in the source volume.
-
-$LF_L$: LinearForm with VectorFEDomainLFIntegrator, with piecewise constant coefficiient all $0$ except $[0.0, 0.0, 1.0]$ in the load volume.
-
-$M_6$: Is an MFEM::Operator implementing the action of $M_\sigma \, E +  LF_S (\frac{LF_S^T \, E}{A_S} \, \frac{1}{R_S \, A_S}) + LF_L (\frac{LF_L^T \, E}{A_L} \, \frac{1}{R_L \, A_L}) $\\
-
-
-Conductivity shall be zero in port\_in and port\_out since J is forced.\\
-
-\subsection{Time Stepping, Backward Euler}
-
-This equations 14 and 19 can be written in the following form ...
-
-\begin{equation}
-   M_L \, \dot{U} = 	M_R \, U + F(t)   
+   M_L \, \dot{U} =  M_R \, U + F(t)
 \end{equation}
 
 Where,\\
 \[
 M_L = \begin{bmatrix}
-	M_B & 0\\
-	0 & M_E
+   M_B & 0\\
+   0 & M_E
 \end{bmatrix}
 \],
 
 \[
 M_R = \begin{bmatrix}
-	0 & C_{EB}\\
-	C_{BE} & M_6
+   0 & C_{EB}\\
+   C_{BE} & M_6
 \end{bmatrix}
 \],
 
 
 \[
 F = \begin{bmatrix}
-	0 \\
-	- \frac{LF_S \, V_S}{R_S \, A_S}
+   0 \\
+   - \frac{LF_S \, V_S}{R_S \, A_S}
 \end{bmatrix}
 \],
 
-In MFEM $M_L$, $M_R$ amd $F$ shall all be block operators.\\
+In MFEM $M_L$ and $M_R$ are block operators; $F(t)$ is a block vector.\\
 
 Backward Euler method can be written ...
 
 \begin{equation}
-	y_{n+1} = 	y_n + h \, \dot{y}_{n+1}   
+   y_{n+1} =   y_n + h \, \dot{y}_{n+1}
 \end{equation}\\
 
 So we need the derivative at step $n+1$.\\
 
-Assuming $k = \dot{U}$, we can write 20 has ...
+With $k = \dot{U}$, the endpoint equation is
 
 \begin{equation}
-	M_L \, k_{n+1} = 	M_R \, U_{n+1} + F_{n+1}  
+   M_L \, k_{n+1} =  M_R \, U_{n+1} + F_{n+1}
 \end{equation}\\
 
 And we know ...
 
 \begin{equation}
-	U_{n+1} = U_n + h \, k_{n+1}  
+   U_{n+1} = U_n + h \, k_{n+1}
 \end{equation}\\
 
 so ...
 
 \begin{equation}
-	M_L \, k_{n+1} = 	M_R \, (U_n + h \, k_{n+1} )+ F_{n+1}  
+   M_L \, k_{n+1} =  M_R \, (U_n + h \, k_{n+1} )+ F_{n+1}
 \end{equation}\\
 
 \begin{equation}
-	(M_L - h \, M_R) \, k_{n+1} = 	M_R \, U_n + F_{n+1}  
+   (M_L - h \, M_R) \, k_{n+1} =    M_R \, U_n + F_{n+1}
 \end{equation}\\
 
 \begin{equation}
-	M_7 \, k_{n+1} = 	M_R \, U_n + F_{n+1}  
+   M_7 \, k_{n+1} =  M_R \, U_n + F_{n+1}
 \end{equation}\\
 
-Where $M_7 = M_L - h \, M_R $. Which is an MFEM::Operator. LHSOperator in MFEM cpp file.\\
+Where $M_7 = M_L - h \, M_R $. Which is an MFEM::Operator. \texttt{LhsOperatorP} in the implementation.\\
 
  The above equation computes $k_{n+1}$ the derivative at time $n+1$. This equation is implemented in TimeDependentOperator::ImplicitSolve function.\\
- 
+
  Now we got to write the complete equation in block matrix for so that we can later compute the preconditioner\\
- 
+
  \[
 \begin{bmatrix}
- 	M_B & -h \, C_{EB}\\
- 	-h \, C_{BE} & M_E \, - h \, M6
- 	\end{bmatrix}
- 	\,  k_{n+1}
- 	=
- 	\begin{bmatrix}
- 		0 & C_{EB}\\
- 		C_{BE} & M6
- 	\end{bmatrix}
- 	\, U_n
- 	+
- 	\begin{bmatrix}
- 		0\\
- 		- \frac{LF_S \, V_{S(n+1)}}{R_S \, A_S}
- 	\end{bmatrix}
+   M_B & -h \, C_{EB}\\
+   -h \, C_{BE} & M_E \, - h \, M_6
+   \end{bmatrix}
+   \,  k_{n+1}
+   =
+   \begin{bmatrix}
+      0 & C_{EB}\\
+      C_{BE} & M_6
+   \end{bmatrix}
+   \, U_n
+   +
+   \begin{bmatrix}
+      0\\
+      - \frac{LF_S \, V_{S(n+1)}}{R_S \, A_S}
+   \end{bmatrix}
  \]
- 
- $M_E \, - h \, M6$ need to be an operator, lhs11.
- 
- 
- 
- 
- 
- 
- 
 
- 
- 
- 
+ $M_E \, - h \, M_6$ need to be an operator, lhs11.
+
+\subsection{Crank--Nicolson and fixed time steps}
+The actual default is \texttt{--time-step cn}; \texttt{be} selects backward
+Euler. Let $\Delta t$ be the full time step and $h$ the implicit stage size.
+For backward Euler $h=\Delta t$ and the preceding equations use the source at
+$t_{n+1}$. For Crank--Nicolson, MFEM's \texttt{ImplicitMidpointSolver} uses
+$h=\Delta t/2$. The code explicitly averages the endpoint source values:
+\[
+ (M_L-hM_R)k=M_R U_n+\frac{F(t_n)+F(t_{n+1})}{2},
+ \qquad U_{n+1}=U_n+\Delta t\,k.
+\]
+Thus this is Crank--Nicolson even for a nonlinear-in-time waveform; evaluating
+only the source at the midpoint would give a different forcing rule.
+\texttt{ImplicitSolve} solves for the stage derivative, not the next field
+state. The previous converged derivative is reused as the next initial guess.
+
+The operator verifies that its stage size remains equal to the assembled
+size; adaptive stepping is not supported. The last step is not shortened:
+for positive end time the run stops on the first step reaching or passing it.
+Choose positive time step and end time (these two inputs are not explicitly
+validated in the current parser). The help description says backward Euler
+is the default, but the initialized option is \texttt{cn}.
+
+\section{Linear Solver and Schur Preconditioner}
+For the stage matrix, define
+\[
+ A=M_B,\quad B_h=-hC_{EB},\quad C_h=-hC_{BE},\quad D=M_E-hM_6.
+\]
+The exact electric Schur complement is
+\[
+ S=D-C_h A^{-1}B_h
+  =M_E-hM_6-h^2 C_{BE}M_B^{-1}C_{EB}.
+\]
+\texttt{SchurPreconditionerP} uses a block factorization with an approximate
+magnetic inverse $H_A$: 20 sweeps of hypre \texttt{l1GS}. The matrix-free
+Schur operator is actually $\widetilde S=D-C_hH_A B_h$, because it uses that
+approximate inverse. For a block right-hand side $(r_B,r_E)$, its action is
+\[
+ z_B=H_A r_B,\quad
+ y_E\simeq\widetilde S^{-1}(r_E-C_hz_B),\quad
+ y_B=z_B-H_A B_h y_E.
+\]
+The inner MPI-aware GMRES uses relative tolerance $0.1$, absolute tolerance
+zero, maximum 20 iterations, and restart dimension 20, starting from zero.
+This inexact inner solve is used inside the outer flexible GMRES.
+
+\subsection{Material and AMS approximations}
+The option \texttt{--schur-preconditioner mass} builds
+\[
+ D_0=M_E-hM_\sigma+hM_{ABC}.
+\]
+Its base inverse $H$ is approximated by 10 hypre \texttt{l1GS} sweeps.
+The alternative \texttt{ams} adds a curl--curl bilinear form,
+\[
+ D_0=M_E-hM_\sigma+hM_{ABC}+\frac{h^2}{\mu}K_{\mathrm{curl}},
+ \quad (K_{\mathrm{curl}})_{ij}
+ =\int_\Omega(\nabla\times\phi_j)\cdot(\nabla\times\phi_i)\,d\Omega,
+\]
+and uses one fixed hypre AMS cycle with tolerance zero. This approximates the
+curl contribution to the Schur complement. The choice affects only the
+preconditioner; it does not change the coupled physical operator.
+
+\subsection{Fixed two-port correction}
+Define
+\[
+ Q=\left[\sqrt{\frac{h}{R_L A_L^2}}L_L,\;
+          \sqrt{\frac{h}{R_S A_S^2}}L_S\right].
+\]
+\texttt{PortCorrectedInverseP} applies the fixed linear map
+\[
+ H_{\mathrm{port}}=H-HQ(I+Q^T H Q)^{-1}Q^T H.
+\]
+The two responses $HQ$ and the $2\times2$ correction matrix are precomputed
+once, using global MPI dot products. Each application needs one base inverse
+application and one batched reduction. This is an approximate inverse based
+on a fixed smoother or AMS cycle, not an exact material solve. A singular or
+ill-conditioned correction matrix causes an error.
+
+\subsection{Outer convergence and diagnostics}
+Outer FGMRES uses restart dimension 150 and a maximum of 1000 iterations.
+\texttt{BlockResidualControllerP} recomputes the true residual
+$r=b-(M_L-hM_R)k$ from the updated iterate and accepts convergence only if
+\[
+ \|r_i\|_2\leq\max(10^{-12},\;\texttt{rtol}\,\|b_i\|_2),
+ \qquad i\in\{B,E\},
+\]
+with MPI global norms. A small combined residual alone is insufficient.
+The usual outer relative and absolute tolerances are set to zero because
+this controller decides convergence. Each solve reports both block residuals,
+RHS norms, derivative norms, and outer iteration information. Failure of
+either block aborts the run instead of accepting the step.
+
+\section{Mesh Preparation and Parallel Execution}
+The input must be three-dimensional. The material sets \texttt{dielectric},
+\texttt{trace}, \texttt{ground}, \texttt{source\_port}, and
+\texttt{load\_port} must each contain exactly one attribute. Required boundary
+sets are \texttt{air\_boundary}, \texttt{source\_port\_top},
+\texttt{load\_port\_top}, \texttt{plane\_vin}, and \texttt{plane\_vout}.
+Names, rather than the numerical tags in the example mesh, select the regions.
+
+Every MPI rank loads and refines the serial mesh before constructing
+\texttt{ParMesh}. Up to three successive refinement passes are controlled by
+\texttt{-rd0}, \texttt{-rd1}, and \texttt{-rd2}. A zero distance skips a pass.
+An element is marked if any of its vertices is strictly closer than the
+specified distance to any trace-material vertex. The trace vertices are
+rebuilt after each pass. This is a vertex-distance heuristic, not the exact
+distance to the trace surface.
+
+The CPU backend is selected. Rank zero prints the MPI process count at
+startup, and global field DOF counts after partitioning. The count describes
+MPI workers; it does not measure physical core affinity. Rank zero recursively
+clears all entries in \texttt{out}, including hidden entries and subdirectories,
+creating it if absent. Other ranks wait at a barrier. Previous output must be
+copied elsewhere before another run. Each rank writes its own mesh partition;
+only rank zero opens the shared voltage-history file.
+
+\section{Source Waveforms and Command-Line Options}
+The source voltage is selected by \texttt{-fi}. Its parameters are resolved
+according to the waveform, with SI units throughout:
+\begin{description}
+ \item[0: Gaussian pulse.]
+ For $0\leq t<2t_c$,
+ \[
+ V_S(t)=4\frac{t}{2t_c}\left(1-\frac{t}{2t_c}\right)
+        \exp\!\left[-\left(\frac{t-t_c}{t_w}\right)^2\right];
+ \]
+ it is zero for $t\geq2t_c$.
+ \texttt{-fp1} is $t_w$ (default 50 ns) and \texttt{-fp2} is $t_c$
+ (default 100 ns).
+ \item[1: Rising step.] $V_S(t)=1-\exp(-t/\tau)$, with \texttt{-fp1}
+ equal to $\tau$ (default 200 ps).
+ \item[2: Sine.] $V_S(t)=\sin(2\pi f t)$, with \texttt{-fp1}
+ equal to $f$ (default 200 MHz).
+\end{description}
+The waveform scale is one volt; there is no separate amplitude option.
+\texttt{-fp2} is used only for the Gaussian. Supplied waveform parameters
+must be positive. The default Gaussian center lies beyond the default 5 ns
+run, so select a suitable end time or pulse parameters when using it.
+
+The following are executable defaults, not the overrides in \texttt{\_run.sh}.
+\begin{center}
+\small
+\begin{tabular}{p{0.47\textwidth}p{0.43\textwidth}}
+\hline
+Option (short / long) & Default and meaning\\
+\hline
+\texttt{-m / --mesh} & \texttt{trace-2.msh}\\
+\texttt{-Rs / --source-impedance} & $50\ \Omega$, strictly positive\\
+\texttt{-Rl / --load-impedance} & $50\ \Omega$, strictly positive\\
+\texttt{-o / --order} & 2, minimum 1\\
+\texttt{-ts / --time-step} & \texttt{cn}; choices \texttt{be}, \texttt{cn}\\
+\texttt{-dt / --deltaT} & $10^{-12}$ s (1 ps)\\
+\texttt{-et / --endTime} & $5\times10^{-9}$ s (5 ns)\\
+\texttt{-sp / --schur-preconditioner} & \texttt{mass}; choices \texttt{mass}, \texttt{ams}\\
+\texttt{-rtol / --relative-tolerance} & $10^{-4}$, strictly positive\\
+\texttt{-rd0 / --refine-distance0} & 0 m; first refinement pass\\
+\texttt{-rd1 / --refine-distance1} & 0 m; second refinement pass\\
+\texttt{-rd2 / --refine-distance2} & 0 m; third refinement pass\\
+\texttt{-si / --save-interval} & $\Delta t$; zero disables step saves\\
+\texttt{-fi / --functionIndex} & 1; waveform index 0, 1, or 2\\
+\texttt{-fp1 / --functionparam1} & Waveform-specific default above\\
+\texttt{-fp2 / --functionparam2} & Gaussian center time\\
+\texttt{-vis / --visualisation} & 2; zero disables live GLVis\\
+\hline
+\end{tabular}
+\end{center}
+Refinement distances and save interval must be nonnegative. Refined-mesh
+export defaults to off: enable with \texttt{-erm / --export-refined-mesh},
+or disable with \texttt{-no-erm / --no-export-refined-mesh}.
+Matrix diagnostics default to off: enable with \texttt{-prm / --printmatrix},
+or disable with \texttt{-dnprm / --donotprintmatrix}.
+
+Build and launch from the repository directory, for example:
+\begin{verbatim}
+make pcbtltsimp_fc
+mpirun -np 8 ./pcbtltsimp_fc --mesh trace-2.msh \
+  --order 1 --deltaT 10e-12 --endTime 2e-9 \
+  --time-step cn --schur-preconditioner ams \
+  --source-impedance 50 --load-impedance 50 \
+  --functionIndex 1 --functionparam1 200e-12 \
+  --relative-tolerance 1e-3 --save-interval 10e-12 \
+  --visualisation 0
+\end{verbatim}
+The make target uses C++17, parallel MFEM, MPI, hypre, and the libraries
+specified in the makefile. The parallel MFEM include and library directory
+can be overridden with \texttt{MFEM\_P\_DIR}.
+The MFEM build must support the iterative solver controller used by this code.
+The supplied \texttt{\_run.sh} provides another launch configuration; it calls
+\texttt{mpirun} without an explicit \texttt{-np}, so the launcher selects its
+process count from the available allocation.
+
+\section{Output Files and Scheduling}
+\begin{itemize}
+ \item \texttt{out/output.txt}: comma-separated rows without a header,
+ containing simulation time in seconds, plane input voltage in volts, plane
+ output voltage in volts, and elapsed compute time in seconds since the last
+ save. The initial zero-field row has compute time zero. Timing excludes the
+ save block and is not cumulative run time.
+ \item \texttt{out/ParaView}: binary ParaView collection named
+ \texttt{pcbtltsimp\_fc}, with fields \texttt{E} and \texttt{B}, including the
+ initial state even if step saves are disabled.
+ \item \texttt{out/pmesh.000000}, etc.: one mesh partition per MPI rank.
+ \item When GLVis is enabled, \texttt{PGlvis} connects to
+ \texttt{localhost:19916} and also saves rank-suffixed grid functions, for
+ example \texttt{out/EGFp1.gf.000000} and \texttt{out/BGFp1.gf.000000}.
+ \item Optional \texttt{out/trace-2-ref.msh} and
+ \texttt{out/trace-2-ref.vtk}: complete refined mesh exported by rank zero.
+ These names are fixed even when a different input mesh is selected.
+ \item Optional distributed matrix dumps use bases \texttt{MBp},
+ \texttt{MEp}, \texttt{CEBp}, \texttt{CBEp}, \texttt{Msigmap},
+ \texttt{MABCp}, and \texttt{Dbasep} under \texttt{out}.
+\end{itemize}
+A save occurs at the first time step reaching each save threshold. No
+interpolation is performed; crossing multiple thresholds produces one saved
+state, then advances the threshold beyond the current time. A final snapshot
+is not forced independently of this schedule.
+
+Live GLVis has a separate schedule based on ten subdivisions of the requested
+end time. Its grid functions are refreshed only by the save block, so a
+coarse save interval can show an older state. With \texttt{-si 0}, live GLVis
+and its grid-function files retain the initial fields. Setting \texttt{-vis 0}
+does not disable ParaView or voltage-history output. Printed field maxima are
+maxima of grid-function entries, not spatial maxima of vector magnitude.
+
 
 \section{The first Trace Tested}
 Using GMSH place a single trace over a ground plane.
@@ -362,14 +566,16 @@ The following physical names are defined:
 
 \begin{verbatim}
 $PhysicalNames
-13
+15
 2 5 "air_boundary"
 2 6 "trace_left"
 2 7 "trace_right"
 2 8 "ground_left"
 2 9 "ground_right"
-2 12 "plane_vin"
-2 13 "plane_vout"
+2 12 "source_port_top"
+2 13 "load_port_top"
+2 14 "plane_vin"
+2 15 "plane_vout"
 3 1 "trace"
 3 2 "ground"
 3 3 "dielectric"
@@ -379,20 +585,28 @@ $PhysicalNames
 $EndPhysicalNames
 \end{verbatim}
  Where the first number is the dimension and the second is the physical interface number.\\
- 
+
 \section{Coding/Debugging}
 
+The following figures are historical results from the development of the fully coupled solver. The old executable name and refinement flag in the first caption do not describe the current command-line interface; these figures are not a validation of every present solver configuration.
 
 
+\begin{figure}[H]
+   \includegraphics[width=0.8\textwidth]{figures/vinvout-16.png}
+   \caption{mpirun -np 8 ./pcbtltsimp\_sim -dt 0.002e-9 -Rl 50 -Rs 50 -rtol 1e-3 -si 0.02e-9 -m "trace-2.msh" -rd 105e-6. trace 0.5mm thick}
+\end{figure}
 
 
-==
+\begin{figure}[H]
+   \includegraphics[width=0.8\textwidth]{figures/b-field-01.png}
+   \caption{The magnetic field propagating from left to right after 200ps}
+\end{figure}
 
+\begin{figure}[H]
+   \includegraphics[width=0.8\textwidth]{figures/b-field-02.png}
+   \caption{The magnetic field propagating from left to right after 400 ps}
+\end{figure}
 
-====
- 
-r\\
-r\\
 Compile Date and Time: \DTMnow.
 
 \end{document}

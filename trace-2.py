@@ -83,17 +83,17 @@ gmsh.model.add("single_trace_pcb_3d")
 
 # Geometry dimensions in meters.
 dielectric_width = 7.0e-3
-dielectric_length = 12.0e-2
+dielectric_length = 60.0e-3
 dielectric_thickness = 1.6e-3
 trace_width = 1.0e-3
 port_thickness = trace_width
 trace_length = dielectric_length + 2 *port_thickness
-copper_thickness = 0.5e-3
+copper_thickness = 350e-6
 
 
 
-air_margin_top = 0.5e-2
-air_margin_bottom = 0.5e-2
+air_margin_top = 0.25e-2
+air_margin_bottom = 0.25e-2
 air_margin_side = 0.15e-2
 
 port_gap = 1e-3

@@ -1,6 +1,6 @@
 #include "mytoolsp.hpp"
 
-#include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
@@ -21,8 +21,20 @@ void CleanOutDirP(MPI_Comm comm, const std::string &directory)
 
    if (myid == 0)
    {
-      const std::string command = "rm -f " + directory + "/*";
-      int ret = std::system(command.c_str());
+      try
+      {
+         // Keep the output directory, but remove all entries recursively,
+         // including hidden files and directories from previous runs.
+         std::filesystem::create_directories(directory);
+         for (const auto &entry : std::filesystem::directory_iterator(directory))
+         {
+            std::filesystem::remove_all(entry.path());
+         }
+      }
+      catch (const std::filesystem::filesystem_error &error)
+      {
+         MFEM_ABORT("Could not clear output directory: " << error.what());
+      }
    }
    MPI_Barrier(comm);
 }
@@ -46,7 +58,8 @@ void PGlvis(int plotCount,
             << "window_title '" << title << "'"
             << keys << std::flush;
 
-   const std::string filename = RankFileName("glvis/" + title + std::to_string(plotCount) + ".gf", myid);
+   const std::string filename = RankFileName(
+      "out/" + title + std::to_string(plotCount) + ".gf", myid);
    std::ofstream out(filename);
    out.precision(precision);
    gf->Save(out);

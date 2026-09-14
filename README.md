@@ -98,6 +98,12 @@ Principal defaults:
 | `-o`, `--order` | `2` | Finite-element order; must be at least 2 |
 | `-dt`, `--deltaT` | `0.01e-9` | Timestep in seconds |
 | `-et`, `--endTime` | `10e-9` | Final time in seconds |
+| `-rtol`, `--relative-tolerance` | `1e-4` | Outer FGMRES relative tolerance |
+| `-rd0`, `--refine-distance0` | `0` | First refinement distance; zero skips the step |
+| `-rd1`, `--refine-distance1` | `0` | Second refinement distance; zero skips the step |
+| `-rd2`, `--refine-distance2` | `0` | Third refinement distance; zero skips the step |
+| `-si`, `--save-interval` | One timestep | Output interval; zero disables step output |
+| `-erm`, `--export-refined-mesh` | Off | Export refined MSH and VTK meshes |
 | `-Rs`, `--source-impedance` | `50` | Source resistance in ohms |
 | `-Rl`, `--load-impedance` | `50` | Load resistance in ohms |
 | `-fi`, `--functionIndex` | `1` | Source selector |
@@ -247,17 +253,16 @@ mpirun -np 1 ./pcbtltsimp_sim -h
 
 ## Output
 
-Both parallel programs write `output.txt` from rank zero. The coupled solver
-writes every timestep; the staggered solver writes according to `-si`. Rows
-contain
+Both parallel programs write `output.txt` from rank zero and sample according
+to `-si`. The coupled solver defaults to one sample per timestep; the staggered
+solver defaults to `0.01e-9 s`. Rows contain
 
 ```text
 time, input_voltage, output_voltage, elapsed_wall_time
 ```
 
-For `pcbtltsimp_sim`, the last column is the wall time for that individual
-timestep. For `pcbtltsimp_st`, it is the wall time accumulated since the
-previous saved sample.
+For both parallel solvers, the last column is the wall time accumulated since
+the previous saved sample.
 
 `pcbtltsim_v1` writes a timestamped file named
 `output_YYYYMMDD_HHMMSS.txt`. Its rows use the same quantities.
