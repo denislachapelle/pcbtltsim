@@ -6,7 +6,25 @@
 #
 # The origin is at the front, left, 0,0,0
 import gmsh
+import math
 import sys
+from pathlib import Path
+
+# -90 bends the trace and board from +x to +y at the origin.
+# -90fgp keeps the bent trace but fills the board/enclosure bounding rectangles.
+full_ground_plane = "-90fgp" in sys.argv
+bend_90 = "-90" in sys.argv or full_ground_plane
+# Optional centered ground slot: -slot x y (full dimensions in meters).
+slot_size = None
+if "-slot" in sys.argv:
+    slot_index = sys.argv.index("-slot")
+    try:
+        slot_x, slot_y = map(float, sys.argv[slot_index + 1:slot_index + 3])
+    except ValueError:
+        sys.exit("Usage: -slot x y (two positive dimensions in meters)")
+    if not all(math.isfinite(size) and size > 0 for size in (slot_x, slot_y)):
+        sys.exit("Slot dimensions must be finite and positive (in meters).")
+    slot_size = (slot_x, slot_y)
 
 def set_volume_mesh_size(volume_tags, size):
     f = gmsh.model.mesh.field.add("Constant")
@@ -31,6 +49,33 @@ def add_plane(x, width, height):
 def add_centered_box(cx, cy, z0, dx, dy, dz):
     """Create an OCC box centered in x/y and starting at z0."""
     return gmsh.model.occ.addBox(cx - dx / 2, cy - dy / 2, z0, dx, dy, dz)
+
+
+def add_board_strip(length, width, z0, thickness, fill_rectangle=False):
+    """Create a straight strip or a square 90-degree bend with equal legs."""
+    if not bend_90:
+        return add_centered_box(0, 0, z0, length, width, thickness)
+    half_length, half_width = length / 2, width / 2
+    if fill_rectangle:
+        return gmsh.model.occ.addBox(-half_length, -half_width, z0,
+                                     half_length + half_width,
+                                     half_length + half_width, thickness)
+    corners = [(-half_length, -half_width), (half_width, -half_width),
+               (half_width, half_length), (-half_width, half_length),
+               (-half_width, half_width), (-half_length, half_width)]
+    points = [gmsh.model.occ.addPoint(x, y, z0) for x, y in corners]
+    lines = [gmsh.model.occ.addLine(points[i], points[(i + 1) % len(points)])
+             for i in range(len(points))]
+    surface = gmsh.model.occ.addPlaneSurface([gmsh.model.occ.addCurveLoop(lines)])
+    extruded = gmsh.model.occ.extrude([(2, surface)], 0, 0, thickness)
+    return next(tag for dim, tag in extruded if dim == 3)
+
+
+def output_bounds(xmin, ymin, zmin, xmax, ymax, zmax):
+    """Rotate output selections with the outgoing leg."""
+    if bend_90:
+        return (-ymax, xmin, zmin, -ymin, xmax, zmax)
+    return (xmin, ymin, zmin, xmax, ymax, zmax)
 
 
 def mapped_surfaces(fragment_map, input_index):
@@ -83,7 +128,7 @@ gmsh.model.add("single_trace_pcb_3d")
 
 # Geometry dimensions in meters.
 dielectric_width = 7.0e-3
-dielectric_length = 60.0e-3
+dielectric_length = 100.0e-3
 dielectric_thickness = 1.6e-3
 trace_width = 1.0e-3
 port_thickness = trace_width
@@ -101,8 +146,8 @@ port_gap = 1e-3
 
 # Coordinate convention:
 #   
-# x = trace length
-# y = board width
+# x = incoming trace direction (and straight trace length)
+# y = board width, or outgoing trace direction with -90
 # z = stack height
 #   ground plane bottom touches z = 0
 ground_z0 = 0.0
@@ -115,14 +160,32 @@ air_height = air_margin_bottom + copper_thickness + dielectric_thickness + coppe
 
 air_z0 = -air_margin_bottom
 
-air = add_centered_box(0, 0, ground_z0 - air_margin_bottom, air_length, air_width, air_height)
-dielectric = add_centered_box(0.0, 0.0, dielectric_z0, dielectric_length, dielectric_width, dielectric_thickness)
-ground = add_centered_box(0.0, 0.0, ground_z0, dielectric_length + 2 * port_thickness, dielectric_width, copper_thickness)
-trace = add_centered_box(0.0, 0.0, trace_z0, trace_length, trace_width, copper_thickness)
+air_xmin, air_xmax = -air_length/2, air_length/2
+air_ymin, air_ymax = -air_width/2, air_width/2
+if bend_90:
+    air_xmax = dielectric_width/2 + air_margin_side
+    air_ymax = air_length/2
+
+air = add_board_strip(air_length, air_width, air_z0, air_height, full_ground_plane)
+dielectric = add_board_strip(dielectric_length, dielectric_width, dielectric_z0, dielectric_thickness, full_ground_plane)
+ground = add_board_strip(trace_length, dielectric_width, ground_z0, copper_thickness, full_ground_plane)
+
+# Optional centered rectangular opening through the ground copper (-slot x y).
+if slot_size is not None:
+    opening = add_centered_box(0.0, 0.0, ground_z0, *slot_size, copper_thickness)
+    cut_volumes, _ = gmsh.model.occ.cut([(3, ground)], [(3, opening)])
+    assert len(cut_volumes) == 1 and cut_volumes[0][0] == 3
+    ground = cut_volumes[0][1]
+
+trace = add_board_strip(trace_length, trace_width, trace_z0, copper_thickness)
 source_port = add_centered_box(-trace_length/2 + port_thickness/2, 0.0, dielectric_z0, port_thickness, trace_width, dielectric_thickness)
 load_port = add_centered_box(trace_length/2 - port_thickness/2, 0.0, dielectric_z0, port_thickness, trace_width, dielectric_thickness)
 plane_vin = add_plane(-trace_length/2+port_gap, trace_width, 2*copper_thickness + dielectric_thickness)
-plane_vout = add_plane(trace_length/2-port_gap/2, trace_width, 2*copper_thickness + dielectric_thickness)
+plane_vout = add_plane(trace_length/2-port_gap, trace_width, 2*copper_thickness + dielectric_thickness)
+
+if bend_90:
+    gmsh.model.occ.rotate([(3, load_port), (2, plane_vout)],
+                          0, 0, 0, 0, 0, 1, math.pi/2)
 
 # Fragment all boxes to make conforming interfaces between regions.
 objects = [(3, air)]
@@ -167,49 +230,50 @@ if "-nopopup" not in sys.argv:
     gmsh.fltk.run()
 
 
-air_zminus = surfaces_in_box(-air_length/2, -air_width/2, ground_z0 - air_margin_bottom,
-                        air_length/2, air_width/2, ground_z0 - air_margin_bottom)
+air_zminus = surfaces_in_box(air_xmin, air_ymin, ground_z0 - air_margin_bottom,
+                        air_xmax, air_ymax, ground_z0 - air_margin_bottom)
 assert len(air_zminus) == 1
 
-air_zplus = surfaces_in_box(-air_length/2, -air_width/2, trace_z0 + copper_thickness + air_margin_top,
-                        air_length/2, air_width/2, trace_z0 + copper_thickness + air_margin_top)
+air_zplus = surfaces_in_box(air_xmin, air_ymin, trace_z0 + copper_thickness + air_margin_top,
+                        air_xmax, air_ymax, trace_z0 + copper_thickness + air_margin_top)
 assert len(air_zplus) == 1
 
-air_xminus = surfaces_in_box(-air_length/2, -air_width/2, ground_z0 - air_margin_bottom,
-                      -air_length/2, air_width/2, trace_z0 + copper_thickness + air_margin_top)
+air_xminus = surfaces_in_box(air_xmin, air_ymin, ground_z0 - air_margin_bottom,
+                      air_xmin, air_ymax, trace_z0 + copper_thickness + air_margin_top)
 assert len(air_xminus) == 1
 
-air_xplus = surfaces_in_box(air_length/2, -air_width/2, ground_z0 - air_margin_bottom,
-                       air_length/2, air_width/2, trace_z0 + copper_thickness + air_margin_top)
+air_xplus = surfaces_in_box(air_xmax, air_ymin, ground_z0 - air_margin_bottom,
+                       air_xmax, air_ymax, trace_z0 + copper_thickness + air_margin_top)
 assert len(air_xplus) == 1
 
-air_yminus = surfaces_in_box(-air_length/2, -air_width/2, ground_z0 - air_margin_bottom,
-                       air_length/2, -air_width/2, trace_z0 + copper_thickness + air_margin_top)
+air_yminus = surfaces_in_box(air_xmin, air_ymin, ground_z0 - air_margin_bottom,
+                       air_xmax, air_ymin, trace_z0 + copper_thickness + air_margin_top)
 assert len(air_yminus) == 1
 
-air_yplus = surfaces_in_box(-air_length/2, air_width/2, ground_z0 - air_margin_bottom,
-                       air_length/2, air_width/2, trace_z0 + copper_thickness + air_margin_top)
+air_yplus = surfaces_in_box(air_xmin, air_ymax, ground_z0 - air_margin_bottom,
+                       air_xmax, air_ymax, trace_z0 + copper_thickness + air_margin_top)
 assert len(air_yplus) == 1
 
 trace_left = surfaces_in_box(-trace_length/2, -trace_width/2, trace_z0,
                         -trace_length/2, trace_width/2, trace_z0 + copper_thickness)
 assert len(trace_left) == 1
 
-trace_right = surfaces_in_box(trace_length/2, -trace_width/2, trace_z0,
-                        trace_length/2, trace_width/2, trace_z0 + copper_thickness)
+trace_right = surfaces_in_box(*output_bounds(trace_length/2, -trace_width/2, trace_z0,
+                        trace_length/2, trace_width/2, trace_z0 + copper_thickness))
 assert len(trace_right) == 1
 
+ground_end_width = trace_length/2 if full_ground_plane else dielectric_width/2
 ground_left = surfaces_in_box(-dielectric_length/2-port_thickness, -dielectric_width/2, ground_z0,
-                        -dielectric_length/2-port_thickness, dielectric_width/2, ground_z0 + copper_thickness)
+                        -dielectric_length/2-port_thickness, ground_end_width, ground_z0 + copper_thickness)
 assert len(ground_left) == 1
 
-ground_right = surfaces_in_box(dielectric_length/2+port_thickness, -dielectric_width/2, ground_z0,
-                        dielectric_length/2+port_thickness, dielectric_width/2, ground_z0 + copper_thickness)
+ground_right = surfaces_in_box(*output_bounds(dielectric_length/2+port_thickness, -dielectric_width/2, ground_z0,
+                        dielectric_length/2+port_thickness, ground_end_width, ground_z0 + copper_thickness))
 assert len(ground_right) == 1
 
 source_port_top = surfaces_in_box(-dielectric_length/2 - port_thickness, -trace_width/2, trace_z0, -dielectric_length/2, trace_width/2, trace_z0)
 
-load_port_top = surfaces_in_box(dielectric_length/2, -trace_width/2, trace_z0, dielectric_length/2 + port_thickness, trace_width/2, trace_z0)
+load_port_top = surfaces_in_box(*output_bounds(dielectric_length/2, -trace_width/2, trace_z0, dielectric_length/2 + port_thickness, trace_width/2, trace_z0))
 
 #dielectric_left = surfaces_in_box(-dielectric_length/2, -dielectric_width/2, dielectric_z0,
 #                        -dielectric_length/2, dielectric_width/2, dielectric_z0 + dielectric_thickness)
@@ -222,6 +286,14 @@ load_port_top = surfaces_in_box(dielectric_length/2, -trace_width/2, trace_z0, d
 
 
 air_boundary = unique_tags([air_zminus, air_zplus, air_xminus, air_xplus, air_yminus, air_yplus])
+if bend_90 and not full_ground_plane:
+    # The L-shaped enclosure has two additional walls inside the bend.
+    air_inner_x = surfaces_in_box(-air_width/2, air_width/2, air_z0,
+                                 -air_width/2, air_ymax, air_z0 + air_height)
+    air_inner_y = surfaces_in_box(air_xmin, air_width/2, air_z0,
+                                 -air_width/2, air_width/2, air_z0 + air_height)
+    assert len(air_inner_x) == 1 and len(air_inner_y) == 1
+    air_boundary = unique_tags([air_boundary, air_inner_x, air_inner_y])
 
 gmsh.model.addPhysicalGroup(3, trace_volumes, name="trace")
 gmsh.model.addPhysicalGroup(3, ground_volumes, name="ground")
@@ -285,9 +357,26 @@ gmsh.model.mesh.generate(3)
 
 # MFEM/glvis commonly read MSH 2.2 cleanly.
 gmsh.option.setNumber("Mesh.MshFileVersion", 2.2)
-gmsh.write("trace-2.msh")
+output_name = Path(__file__).stem
+gmsh.write(f"{output_name}.msh")
 
 if "-nopopup" not in sys.argv:
     gmsh.fltk.run()
 
 #gmsh.finalize()
+
+# Write voltage-plane bounds in meters using the defined geometry dimensions.
+with open(f"{output_name}.txt", "w", encoding="utf-8") as bounds_file:
+    bounds_file.write("# name xm xp ym yp zm zp (meters)\n")
+    for name, x in (
+        ("plane_vin", -trace_length/2 + port_gap),
+        ("plane_vout", trace_length/2 - port_gap),
+    ):
+        bounds = (x, -trace_width/2, 0.0,
+                  x, trace_width/2, 2*copper_thickness + dielectric_thickness)
+        if name == "plane_vout":
+            bounds = output_bounds(*bounds)
+        xm, ym, zm, xp, yp, zp = bounds
+        bounds_file.write(
+            f"{name} {xm:.12g} {xp:.12g} {ym:.12g} {yp:.12g} {zm:.12g} {zp:.12g}\n"
+        )

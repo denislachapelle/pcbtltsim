@@ -16,7 +16,7 @@
 // uses FGMRES with a Schur preconditioner (mass or AMS approximation) and
 // checks the true residual separately for both field blocks.
 //
-// Measures input/output voltages from E on named planes and writes their time
+// Measures all plane voltages from E on named planes and writes their time
 // histories and compute timings to out/output.txt. Saves E and B for ParaView
 // and offline GLVis, with optional live GLVis visualization and refined-mesh
 // export. Command-line options control the mesh, element order, refinement,
@@ -37,6 +37,7 @@
 #include <limits>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -206,45 +207,62 @@ real_t ComputeAreaP(ParMesh &mesh, const string &name)
    return area_lf(ones);
 }
 
-// Bounds of a named mesh plane, used only to retain the default measurement
-// locations in main. ComputeVoltageP itself does not require a named surface.
-struct PlaneBounds
+// Read on rank zero and broadcast so every rank constructs the same measurements.
+struct VoltagePlane
 {
-   Vector lower, upper;
-   PlaneBounds() : lower(3), upper(3) { }
+   string name;
+   real_t xm, xp, ym, yp, zm, zp;
 };
 
-PlaneBounds GetPlaneBounds(ParMesh &mesh, const string &name)
+vector<VoltagePlane> ReadVoltagePlanes(const string &meshFile, MPI_Comm comm)
 {
-   const Array<int> marker = mesh.bdr_attribute_sets.GetAttributeSetMarker(name);
-   Vector localLower(3), localUpper(3);
-   localLower = numeric_limits<real_t>::max();
-   localUpper = -numeric_limits<real_t>::max();
-   Array<int> vertices;
-   for (int be = 0; be < mesh.GetNBE(); ++be)
+   const size_t slash = meshFile.find_last_of("/\\");
+   const size_t dot = meshFile.find_last_of('.');
+   const string path = meshFile.substr(0,
+      dot != string::npos && (slash == string::npos || dot > slash)
+      ? dot : meshFile.size()) + ".txt";
+   int rank;
+   MPI_Comm_rank(comm, &rank);
+   string contents;
+   if (rank == 0)
    {
-      if (!marker[mesh.GetBdrAttribute(be) - 1]) { continue; }
-      mesh.GetBdrElementVertices(be, vertices);
-      for (int vertex : vertices)
-      {
-         for (int d = 0; d < 3; ++d)
-         {
-            localLower[d] = min(localLower[d], mesh.GetVertex(vertex)[d]);
-            localUpper[d] = max(localUpper[d], mesh.GetVertex(vertex)[d]);
-         }
-      }
+      ifstream input(path);
+      MFEM_VERIFY(input, "Could not open voltage plane file: " << path);
+      ostringstream buffer;
+      buffer << input.rdbuf();
+      MFEM_VERIFY(!input.bad(), "Could not read voltage plane file: " << path);
+      contents = buffer.str();
+      MFEM_VERIFY(contents.size() <= static_cast<size_t>(numeric_limits<int>::max()),
+                  "Voltage plane file is too large: " << path);
    }
-   PlaneBounds bounds;
-   MPI_Allreduce(localLower.GetData(), bounds.lower.GetData(), 3,
-                 MPITypeMap<real_t>::mpi_type, MPI_MIN, mesh.GetComm());
-   MPI_Allreduce(localUpper.GetData(), bounds.upper.GetData(), 3,
-                 MPITypeMap<real_t>::mpi_type, MPI_MAX, mesh.GetComm());
-   for (int d = 0; d < 3; ++d)
+   int length = static_cast<int>(contents.size());
+   MPI_Bcast(&length, 1, MPI_INT, 0, comm);
+   contents.resize(length);
+   if (length > 0) { MPI_Bcast(&contents[0], length, MPI_CHAR, 0, comm); }
+
+   vector<VoltagePlane> planes;
+   set<string> names;
+   istringstream input(contents);
+   string line;
+   int lineNumber = 0;
+   while (getline(input, line))
    {
-      MFEM_VERIFY(bounds.lower[d] <= bounds.upper[d],
-                  "Voltage plane is missing or empty: " << name);
+      ++lineNumber;
+      line = line.substr(0, line.find('#'));
+      istringstream row(line);
+      VoltagePlane plane;
+      if (!(row >> plane.name)) { continue; }
+      MFEM_VERIFY(row >> plane.xm >> plane.xp >> plane.ym >> plane.yp
+                      >> plane.zm >> plane.zp,
+                  "Expected name xm xp ym yp zm zp in " << path << ":" << lineNumber);
+      string extra;
+      MFEM_VERIFY(!(row >> extra), "Unexpected value in " << path << ":" << lineNumber);
+      MFEM_VERIFY(names.insert(plane.name).second,
+                  "Duplicate voltage plane name in " << path << ": " << plane.name);
+      planes.push_back(plane);
    }
-   return bounds;
+   MFEM_VERIFY(!planes.empty(), "No voltage planes defined in " << path);
+   return planes;
 }
 
 // Approximate -integral(E_z dy dz)/(yp-ym) using an n-by-m midpoint grid.
@@ -266,32 +284,37 @@ private:
 
 public:
    // p = plus (maximum), m = minus (minimum); coordinates are in meters.
-   // xp == xm, yp > ym, zp > zm. n samples span y, m samples span z.
+   // Either xp == xm (yz plane) or yp == ym (xz plane).
+   // n samples span the horizontal width, m samples span z; zp > zm.
    // Call collectively with identical bounds and counts on every MPI rank.
    ComputeVoltageP(ParGridFunction &eField_,
                    real_t xp, real_t xm, real_t yp, real_t ym,
                    real_t zp, real_t zm, int n = 32, int m = 32)
-      : eField(eField_), width(yp - ym), voltageWeight(0.0)
+      : eField(eField_), width(0.0), voltageWeight(0.0)
    {
       ParMesh &mesh = *eField.ParFESpace()->GetParMesh();
       MFEM_VERIFY(mesh.Dimension() == 3 && mesh.SpaceDimension() == 3,
                   "Voltage measurement requires a 3D mesh.");
       MFEM_VERIFY(isfinite(xp) && isfinite(xm) && isfinite(yp) &&
                   isfinite(ym) && isfinite(zp) && isfinite(zm) &&
-                  yp > ym && zp > zm,
-                  "Voltage plane needs finite limits, yp > ym and zp > zm.");
+                  zp > zm,
+                  "Voltage plane needs finite limits and zp > zm.");
       MFEM_VERIFY(n > 0 && m > 0 && n <= numeric_limits<int>::max() / 3 / m,
                   "Voltage sampling counts must be positive and 3*n*m must fit in an int.");
       const real_t scale = max({abs(xp), abs(xm), abs(yp), abs(ym),
-                                abs(zp), abs(zm), yp - ym, zp - zm});
+                                abs(zp), abs(zm), xp - xm, yp - ym, zp - zm});
       const real_t tolerance = 128 * numeric_limits<real_t>::epsilon() * scale;
-      MFEM_VERIFY(abs(xp - xm) <= tolerance,
-                  "Voltage measurement is a yz plane: xp must equal xm.");
+      const bool normalX = abs(xp - xm) <= tolerance && yp - ym > tolerance;
+      const bool normalY = abs(yp - ym) <= tolerance && xp - xm > tolerance;
+      MFEM_VERIFY(normalX || normalY,
+                  "Voltage plane requires xp == xm and yp > ym (yz plane), "
+                  "or yp == ym and xp > xm (xz plane).");
+      width = normalX ? yp - ym : xp - xm;
 
       const int count = n * m;
-      const real_t dy = width / n;
+      const real_t dw = width / n;
       const real_t dz = (zp - zm) / m;
-      // Each point represents area dy*dz. Dividing by width leaves height/count.
+      // Each point represents area dw*dz. Dividing by width leaves height/count.
       voltageWeight = -(zp - zm) / count;
       DenseMatrix points(3, count);
       for (int i = 0; i < n; ++i)
@@ -299,8 +322,8 @@ public:
          for (int j = 0; j < m; ++j)
          {
             const int q = i * m + j;
-            points(0, q) = 0.5 * (xp + xm);
-            points(1, q) = ym + (i + 0.5) * dy;
+            points(0, q) = normalX ? 0.5 * (xp + xm) : xm + (i + 0.5) * dw;
+            points(1, q) = normalX ? ym + (i + 0.5) * dw : 0.5 * (yp + ym);
             points(2, q) = zm + (j + 0.5) * dz;
          }
       }
@@ -1164,21 +1187,28 @@ int main(int argc, char *argv[])
    else { odeSolver = make_unique<BackwardEulerSolver>(); }
    odeSolver->Init(traceOp);
 
-   // Retain the mesh's default measurement locations, but pass explicit bounds.
-   // Any other yz rectangle inside the mesh can be supplied to ComputeVoltageP.
-   const PlaneBounds inputPlane = GetPlaneBounds(pmesh, "plane_vin");
-   const PlaneBounds outputPlane = GetPlaneBounds(pmesh, "plane_vout");
-   const int voltageSamplesY = 32, voltageSamplesZ = 32;
-   ComputeVoltageP voltageInput(EGF,
-      inputPlane.upper[0], inputPlane.lower[0],
-      inputPlane.upper[1], inputPlane.lower[1],
-      inputPlane.upper[2], inputPlane.lower[2],
-      voltageSamplesY, voltageSamplesZ);
-   ComputeVoltageP voltageOutput(EGF,
-      outputPlane.upper[0], outputPlane.lower[0],
-      outputPlane.upper[1], outputPlane.lower[1],
-      outputPlane.upper[2], outputPlane.lower[2],
-      voltageSamplesY, voltageSamplesZ);
+   const vector<VoltagePlane> voltagePlanes = ReadVoltagePlanes(mesh_file, comm);
+   vector<unique_ptr<ComputeVoltageP>> voltageMeasurements;
+   for (const VoltagePlane &plane : voltagePlanes)
+   {
+      voltageMeasurements.push_back(make_unique<ComputeVoltageP>(EGF,
+         plane.xp, plane.xm, plane.yp, plane.ym, plane.zp, plane.zm));
+   }
+   vector<real_t> voltages(voltageMeasurements.size());
+   auto measureVoltages = [&]()
+   {
+      for (size_t i = 0; i < voltageMeasurements.size(); ++i)
+      {
+         voltages[i] = voltageMeasurements[i]->GetVoltage();
+      }
+   };
+   auto printVoltages = [&]()
+   {
+      for (size_t i = 0; i < voltages.size(); ++i)
+      {
+         cout << voltages[i] << " " << voltagePlanes[i].name << "\n";
+      }
+   };
 
    // Track simulation steps and a separate schedule for live GLVis updates.
    real_t time = 0.0;
@@ -1187,18 +1217,16 @@ int main(int argc, char *argv[])
    const int nbrOfPlot = 10;
    const real_t plotTimeInterval = endTime / nbrOfPlot;
 
-   real_t vin = voltageInput.GetVoltage();
-   real_t vout = voltageOutput.GetVoltage();
+   measureVoltages();
 
    // Measure and print the initial field state using global reductions.
    const real_t initialBmax = GlobalMax(BGF, comm);
    const real_t initialEmax = GlobalMax(EGF, comm);
    if (myid == 0)
    {
-      cout << time << " time\n"
-           << vin << " voltageInput\n"
-           << vout << " voltageOutput\n"
-           << initialBmax << " BGF Max\n"
+      cout << time << " time\n";
+      printVoltages();
+      cout << initialBmax << " BGF Max\n"
            << initialEmax << " EGF Max\n\n";
    }
 
@@ -1218,7 +1246,12 @@ int main(int argc, char *argv[])
 
    if(myid == 0)
    {
-      file << traceOp.GetTime() << ", " << vin << ", " << vout << ", 0" << endl;
+      file << "# time";
+      for (const VoltagePlane &plane : voltagePlanes) { file << ", " << plane.name; }
+      file << ", RealTime\n";
+      file << traceOp.GetTime();
+      for (real_t voltage : voltages) { file << ", " << voltage; }
+      file << ", 0" << endl;
    }
 
    // Measure compute time between saved outputs, excluding the save block.
@@ -1238,7 +1271,7 @@ int main(int argc, char *argv[])
       
 
       // At each save threshold, refresh grid functions from U, write fields,
-      // and record time, input/output voltages, and elapsed compute time.
+      // and record time, all plane voltages, and elapsed compute time.
       if (saveInterval > 0.0 && time >= nextSaveTime)
       {
          timer.Stop();
@@ -1246,21 +1279,20 @@ int main(int argc, char *argv[])
          paraview.SetCycle(cycle);
          paraview.SetTime(time);
          paraview.Save();
-         vin = voltageInput.GetVoltage();
-         vout = voltageOutput.GetVoltage();
+         measureVoltages();
          const real_t bmax = GlobalMax(BGF, comm);
          const real_t emax = GlobalMax(EGF, comm);
 
          if (myid == 0)
          {
-            cout << time << " time\n"
-                 << vin << " voltageInput\n"
-                 << vout << " voltageOutput\n"
-                 << bmax << " BGF Max\n"
+            cout << time << " time\n";
+            printVoltages();
+            cout << bmax << " BGF Max\n"
                  << emax << " EGF Max\n"
                  << timer.RealTime() << " RealTime()\n\n";
-            file << traceOp.GetTime() << ", " << vin << ", " << vout
-                 << ", " << timer.RealTime() << endl;
+            file << traceOp.GetTime();
+            for (real_t voltage : voltages) { file << ", " << voltage; }
+            file << ", " << timer.RealTime() << endl;
          }
 
          // Move the next threshold beyond the current time if a step crossed
