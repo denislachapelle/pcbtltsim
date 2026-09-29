@@ -16,7 +16,8 @@ void PGlvis(int plotCount,
             mfem::ParGridFunction *gf,
             const std::string &title,
             int precision = 8,
-            const std::string &keys = " keys 'mmcj'");
+            const std::string &keys = " keys 'mmcj'",
+            const std::string &directory = "out");
 
 mfem::real_t GlobalMax(const mfem::ParGridFunction &gf, MPI_Comm comm);
 

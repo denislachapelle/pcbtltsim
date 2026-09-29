@@ -46,7 +46,8 @@ void PGlvis(int plotCount,
             ParGridFunction *gf,
             const std::string &title,
             int precision,
-            const std::string &keys)
+            const std::string &keys,
+            const std::string &directory)
 {
    char vishost[] = "localhost";
    const int visport = 19916;
@@ -59,8 +60,9 @@ void PGlvis(int plotCount,
             << keys << std::flush;
 
    const std::string filename = RankFileName(
-      "out/" + title + std::to_string(plotCount) + ".gf", myid);
+      directory + "/" + title + std::to_string(plotCount) + ".gf", myid);
    std::ofstream out(filename);
+   MFEM_VERIFY(out, "Could not open grid function output file: " << filename);
    out.precision(precision);
    gf->Save(out);
 }

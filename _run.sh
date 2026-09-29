@@ -1,20 +1,15 @@
 mpirun -np 8 ./pcbtltsimp_fc \
---mesh trace-2.msh \
---source-impedance 66.8 \
---load-impedance 66.8 \
---order 1 \
---deltaT 2e-12 \
---time-step cn \
---schur-preconditioner ams \
---endTime 5e-9 \
---save-interval 2e-12 \
---relative-tolerance 1e-3 \
---refine-distance0 3e-3 \
---refine-distance1 1.5e-3 \
---refine-distance2 0 \
---export-refined-mesh \
---functionIndex 1 \
---functionparam1 100e-12 \
---functionparam2 200e-12 \
---donotprintmatrix \
---visualisation 1
+   --mesh trace-2.msh \
+   --source-impedance 66.8 \
+   --load-impedance 66.8 \
+   --order 1 \
+   --deltaT 0.005e-9 \
+   --time-step cn \
+   --endTime 1e-9 \
+   --save-interval 0.01e-9 \
+   --relative-tolerance 1e-3 \
+   --functionIndex 1 \
+   --functionparam1 200e-12 \
+   --functionparam2 600e-12 \
+   --donotsavematrix \
+   --visualisation 1

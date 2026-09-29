@@ -129,7 +129,7 @@ SchurPreconditionerP::SchurPreconditionerP(
    const HypreParMatrix &D_base_matrix,
    const Vector &load_port, const Vector &source_port,
    real_t load_factor, real_t source_factor,
-   mfem::ParFiniteElementSpace *ams_space)
+   mfem::ParFiniteElementSpace &ams_space)
    : mfem::Solver(bo_.Height(), bo_.Width()),
      comm(comm_),
      myid(0),
@@ -154,24 +154,15 @@ SchurPreconditionerP::SchurPreconditionerP(
 
    schurComp = std::make_unique<SchurComplementP>(bo, *Ainv);
 
-   if (ams_space)
-   {
-      auto ams = std::make_unique<mfem::HypreAMS>(D_base_matrix, ams_space);
-      ams->SetPrintLevel(0);
-      // One fixed cycle keeps the port-corrected map linear and reusable.
-      HYPRE_AMSSetMaxIter(*ams, 1);
-      HYPRE_AMSSetTol(*ams, 0.0);
-      DbaseInv = std::move(ams);
-   }
-   else
-   {
-      DbaseInv = std::make_unique<HypreSmoother>(
-         D_base_matrix, HypreSmoother::l1GS, 10);
-   }
+   DbaseInv = std::make_unique<mfem::HypreAMS>(D_base_matrix, &ams_space);
+   DbaseInv->SetPrintLevel(0);
+   // One fixed cycle keeps the port-corrected map linear and reusable.
+   HYPRE_AMSSetMaxIter(*DbaseInv, 1);
+   HYPRE_AMSSetTol(*DbaseInv, 0.0);
    DbaseInv->iterative_mode = false;
 
    // Precompute the two port responses once. Each application needs one
-   // fixed smoother application and one batched global reduction, with no
+   // fixed AMS cycle and one batched global reduction, with no
    // innermost Krylov solve. Ordinary Schur GMRES is valid because this
    // preconditioner is now a fixed linear map.
    Dinv = std::make_unique<PortCorrectedInverseP>(
@@ -180,7 +171,7 @@ SchurPreconditionerP::SchurPreconditionerP(
    SCinv = std::make_unique<GMRESSolver>(comm);
 
    // Attach the matrix-free operator before the fixed D-block preconditioner;
-   // this avoids asking HypreSmoother to rebuild itself from SchurComplementP.
+   // this avoids rebuilding the preconditioner from SchurComplementP.
    SCinv->SetOperator(*schurComp);
    SCinv->SetPreconditioner(*Dinv);
    SCinv->SetRelTol(1.0e-1);

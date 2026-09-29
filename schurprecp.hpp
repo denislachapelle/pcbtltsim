@@ -38,7 +38,7 @@ public:
 
 /**
  * Parallel block-factorization preconditioner. HypreSmoother approximates
- * A^{-1}; smoothing or AMS approximates the supplied Schur matrix inverse.
+ * A^{-1}; AMS approximates the supplied Schur matrix inverse.
  * A fixed two-port correction
  * handles port coupling, and an MPI-aware inner GMRES approximates S^{-1}.
  */
@@ -58,7 +58,7 @@ private:
 
    std::unique_ptr<mfem::HypreSmoother> Ainv;
    std::unique_ptr<SchurComplementP> schurComp;
-   std::unique_ptr<mfem::Solver> DbaseInv;
+   std::unique_ptr<mfem::HypreAMS> DbaseInv;
    std::unique_ptr<mfem::Solver> Dinv;
    std::unique_ptr<mfem::GMRESSolver> SCinv;
 
@@ -75,7 +75,7 @@ public:
                         const mfem::Vector &source_port,
                         mfem::real_t load_factor,
                         mfem::real_t source_factor,
-                        mfem::ParFiniteElementSpace *ams_space = nullptr);
+                        mfem::ParFiniteElementSpace &ams_space);
 
    void SetOperator(const mfem::Operator &op) override;
 
